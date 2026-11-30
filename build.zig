@@ -113,6 +113,19 @@ pub fn build(b: *std.Build) void {
     // command itself, like this: `zig build run -- arg1 arg2 etc`
     run_cmd.addPassthruArgs();
 
+    const node_alloc_bench = b.addExecutable(.{
+        .name = "bench-node-alloc",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/bench/node_alloc.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "fie", .module = mod }},
+        }),
+    });
+    const run_node_alloc_bench = b.addRunArtifact(node_alloc_bench);
+    run_node_alloc_bench.addPassthruArgs();
+    b.step("bench-node-alloc", "Compare pooled and direct rope node allocation").dependOn(&run_node_alloc_bench.step);
+
     // Creates an executable that will run `test` blocks from the provided module.
     // Here `mod` needs to define a target, which is why earlier we made sure to
     // set the releative field.

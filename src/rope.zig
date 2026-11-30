@@ -2,90 +2,41 @@ const std = @import("std");
 
 const ChunkSize = 1024;
 
-const Slot = union {
-    node: Node,
-    next: ?*Slot,
-};
+const Chunk = [ChunkSize]u8;
+const ChunkPool = std.heap.MemoryPool(Chunk);
 
-const VariableList = struct {
-    data: []Slot,
-    head: ?*Slot,
-    capacity: usize,
+const Storage = struct {
     alloc: std.mem.Allocator,
-    const Self = @This();
+    nodes: std.heap.MemoryPool(Node) = .empty,
+    chunks: ChunkPool = .empty,
 
-    pub fn init(capacity: usize, alloc: std.mem.Allocator) !Self {
-        const list = try alloc.create([capacity]Slot);
-        for (0..capacity) |i| {
-            list[i].next = &list[i + 1];
-        }
-        list[capacity - 1].next = null;
-        return .{
-            .data = list,
-            .head = &list[0],
-            .capacity = capacity,
-            .alloc = alloc,
-        };
-    }
-
-    pub fn deinit(self: *Self) void {
-        self.alloc.destroy(self.data);
-    }
-
-    pub fn acquire(self: *Self) !?*Slot {
-        if (self.head) |slot| {
-            self.head = slot.next;
-            return slot;
-        } else {
-            const tmp = try self.alloc.realloc(self.data, self.capacity * 2);
-            for (1..self.capacity) |i| {
-                tmp[i].next = &tmp[i + 1];
-            }
-            tmp[self.capacity - 1].next = null;
-            self.head = &tmp[1];
-            return tmp[0];
-        }
-    }
-
-    pub fn release(self: *Self, slot: *Slot) void {
-        slot.* = .{ .next = self.head };
-        self.head = slot;
+    fn deinit(self: *Storage) void {
+        self.chunks.deinit(self.alloc);
+        self.nodes.deinit(self.alloc);
     }
 };
 
 pub const TextBuffer = struct {
     root: *Node,
-    vl: *VariableList,
+    storage: Storage,
     cursor: usize,
-    alloc: std.mem.Allocator,
 
     const Self = @This();
 
     pub fn init(initial_text: []const u8, alloc: std.mem.Allocator) !Self {
-        const vl = VariableList.init(64, alloc);
-        const first_chunk = @min(initial_text.len, ChunkSize);
-        var root = try Node.initLeaf(vl, initial_text[0..first_chunk]);
-        errdefer root.deinit(vl);
-
-        if (initial_text.len > first_chunk) {
-            root = try Node.insert(
-                alloc,
-                root,
-                first_chunk,
-                initial_text[first_chunk..],
-            );
-        }
+        var storage: Storage = .{ .alloc = alloc };
+        errdefer storage.deinit();
+        const root = try Node.initTree(&storage, initial_text);
 
         return Self{
             .root = root,
+            .storage = storage,
             .cursor = 0,
-            .alloc = alloc,
         };
     }
 
     pub fn deinit(self: *Self) void {
-        self.root.deinit(self.alloc);
-        self.vl.deinit();
+        self.storage.deinit();
     }
 
     pub fn length(self: *const Self) usize {
@@ -98,19 +49,19 @@ pub const TextBuffer = struct {
 
     pub fn insert(self: *Self, ch: u8) !void {
         const single = [1]u8{ch};
-        self.root = try Node.insert(self.alloc, self.root, self.cursor, &single);
+        self.root = try Node.insert(&self.storage, self.root, self.cursor, &single);
         self.cursor += 1;
     }
 
     pub fn insertSlice(self: *Self, text: []const u8) !void {
-        self.root = try Node.insert(self.alloc, self.root, self.cursor, text);
+        self.root = try Node.insert(&self.storage, self.root, self.cursor, text);
         self.cursor += text.len;
     }
 
     pub fn deleteBackward(self: *Self) !void {
         if (self.cursor == 0) return;
         self.root = try Node.deleteRange(
-            self.alloc,
+            &self.storage,
             self.root,
             self.cursor - 1,
             self.cursor,
@@ -121,7 +72,7 @@ pub const TextBuffer = struct {
     pub fn deleteForward(self: *Self) !void {
         if (self.cursor >= self.length()) return;
         self.root = try Node.deleteRange(
-            self.alloc,
+            &self.storage,
             self.root,
             self.cursor,
             self.cursor + 1,
@@ -134,6 +85,11 @@ pub const TextBuffer = struct {
 
     pub fn moveCursorRel(self: *Self, rel: isize) void {
         self.cursor = @min(self.cursor +| rel, self.length());
+        if (rel >= 0) {
+            self.cursor = @min(self.cursor + @as(usize, rel), self.length());
+        } else {
+            self.cursor = self.cursor -| @as(usize, -rel);
+        }
     }
 };
 
@@ -162,12 +118,24 @@ pub const Node = union(enum) {
     };
 
     pub const Leaf = struct {
-        buf: [ChunkSize]u8 = undefined,
-        len: u16 = 0,
-        lines: u16 = 0,
+        buf: *align(ChunkPool.item_alignment.toByteUnits()) Chunk,
+        len: u16,
+        lines: u16,
 
         pub fn slice(self: *const Leaf) []const u8 {
             return self.buf[0..self.len];
+        }
+
+        fn insert(self: *Leaf, index: usize, text: []const u8) void {
+            const new_len = @as(usize, self.len) + text.len;
+            std.mem.copyBackwards(
+                u8,
+                self.buf[index + text.len .. new_len],
+                self.buf[index..self.len],
+            );
+            @memcpy(self.buf[index .. index + text.len], text);
+            self.len = @intCast(new_len);
+            self.lines += @intCast(std.mem.count(u8, text, "\n"));
         }
     };
 
@@ -176,46 +144,69 @@ pub const Node = union(enum) {
         right: ?*Node,
     };
 
-    fn initLeaf(vl: *VariableList, data: []const u8) !*Node {
+    fn initLeaf(storage: *Storage, data: []const u8) !*Node {
         std.debug.assert(data.len <= ChunkSize);
-        const node = try vl.acquire();
-        node.* = .{ .leaf = .{} };
-        @memcpy(node.leaf.buf[0..data.len], data);
-        node.leaf.len = @intCast(data.len);
-        node.leaf.lines = @intCast(std.mem.count(u8, data, "\n"));
+        const node = try storage.nodes.create(storage.alloc);
+        errdefer storage.nodes.destroy(node);
+        const buf = try storage.chunks.create(storage.alloc);
+        @memcpy(buf[0..data.len], data);
+        node.* = .{ .leaf = .{
+            .buf = buf,
+            .len = @intCast(data.len),
+            .lines = @intCast(std.mem.count(u8, data, "\n")),
+        } };
         return node;
     }
 
-    fn clearLeaf(node: *Node) *Node {
+    fn initTree(storage: *Storage, data: []const u8) std.mem.Allocator.Error!*Node {
+        if (data.len <= ChunkSize) return initLeaf(storage, data);
+
+        const chunks = 1 + (data.len - 1) / ChunkSize;
+        const mid = (chunks / 2) * ChunkSize;
+        const left = try initTree(storage, data[0..mid]);
+        errdefer left.deinit(storage);
+        const right = try initTree(storage, data[mid..]);
+        errdefer right.deinit(storage);
+        const node = try storage.nodes.create(storage.alloc);
+        node.setInternal(left, right);
+        return node;
+    }
+
+    fn clear(self: *Node, storage: *Storage) *Node {
+        var node = self;
+        while (node.* == .internal) {
+            const in = node.internal;
+            in.right.deinit(storage);
+            storage.nodes.destroy(node);
+            node = in.left;
+        }
         node.leaf.len = 0;
         node.leaf.lines = 0;
         return node;
     }
 
-    fn initInternal(vl: VariableList, left: *Node, right: *Node) !*Node {
-        const node = try vl.acquire();
+    fn setInternal(node: *Node, left: *Node, right: *Node) void {
         node.* = .{
             .internal = .{
                 .left = left,
                 .right = right,
-                .left_summary = .{},
-                .total_summary = .{},
-                .height = 0,
+                .left_summary = undefined,
+                .total_summary = undefined,
+                .height = undefined,
             },
         };
         node.update();
-        return node;
     }
 
-    pub fn deinit(self: *Node, vl: *VariableList) void {
+    pub fn deinit(self: *Node, storage: *Storage) void {
         switch (self.*) {
-            .leaf => {},
+            .leaf => |lf| storage.chunks.destroy(lf.buf),
             .internal => |in| {
-                in.left.deinit(vl);
-                in.right.deinit(vl);
+                in.left.deinit(storage);
+                in.right.deinit(storage);
             },
         }
-        vl.release(.{ .node = self });
+        storage.nodes.destroy(self);
     }
 
     pub fn summary(self: *const Node) Summary {
@@ -253,6 +244,7 @@ pub const Node = union(enum) {
     }
 
     pub fn byteAt(self: *const Node, index: usize) u8 {
+        std.debug.assert(index < self.summary().bytes);
         var curr = self;
         var rem = index;
         while (true) {
@@ -317,13 +309,23 @@ pub const Node = union(enum) {
 
     // Concat & Split
 
-    pub fn concat(vl: VariableList, left_opt: ?*Node, right_opt: ?*Node) !?*Node {
-        if (left_opt == null) return right_opt;
-        if (right_opt == null) return left_opt;
+    pub fn concat(storage: *Storage, left_opt: ?*Node, right_opt: ?*Node) !?*Node {
+        const left = left_opt orelse return right_opt;
+        const right = right_opt orelse return left;
+        return try join(storage, left, right, null);
+    }
 
-        const left = left_opt.?;
-        const right = right_opt.?;
+    fn joinWithParent(storage: *Storage, left: *Node, right: *Node, parent: *Node) *Node {
+        // A supplied parent lets the join finish without allocating.
+        return join(storage, left, right, parent) catch unreachable;
+    }
 
+    fn join(
+        storage: *Storage,
+        left: *Node,
+        right: *Node,
+        parent: ?*Node,
+    ) std.mem.Allocator.Error!*Node {
         if (left.* == .leaf and right.* == .leaf) {
             const total_len = @as(usize, left.leaf.len) + @as(usize, right.leaf.len);
             if (total_len <= ChunkSize) {
@@ -333,7 +335,9 @@ pub const Node = union(enum) {
                 );
                 left.leaf.len = @intCast(total_len);
                 left.leaf.lines += right.leaf.lines;
-                vl.release(.{ .node = right });
+                storage.chunks.destroy(right.leaf.buf);
+                storage.nodes.destroy(right);
+                if (parent) |node| storage.nodes.destroy(node);
                 return left;
             }
         }
@@ -342,48 +346,53 @@ pub const Node = union(enum) {
         const hr = right.height();
 
         if (hl > hr + 1) {
-            left.internal.right = (try concat(vl, left.internal.right, right)).?;
+            left.internal.right = try join(storage, left.internal.right, right, parent);
             return rebalance(left);
         } else if (hr > hl + 1) {
-            right.internal.left = (try concat(vl, left, right.internal.left)).?;
+            right.internal.left = try join(storage, left, right.internal.left, parent);
             return rebalance(right);
-        } else {
-            return try initInternal(vl, left, right);
         }
+
+        const node = parent orelse try storage.nodes.create(storage.alloc);
+        node.setInternal(left, right);
+        return node;
     }
 
-    pub fn split(vl: VariableList, node: *Node, index: usize) !SplitResult {
+    fn splitLeaf(storage: *Storage, node: *Node, index: usize) !*Node {
+        const left = &node.leaf;
+        const right = try initLeaf(storage, left.slice()[index..]);
+        left.len = @intCast(index);
+        left.lines -= right.leaf.lines;
+        return right;
+    }
+
+    pub fn split(storage: *Storage, node: *Node, index: usize) std.mem.Allocator.Error!SplitResult {
         const total = node.summary().bytes;
         if (index == 0) return .{ .left = null, .right = node };
         if (index >= total) return .{ .left = node, .right = null };
 
         switch (node.*) {
-            .leaf => |*lf| {
-                const right_slice = lf.buf[index..lf.len];
-                const right_leaf = try initLeaf(vl, right_slice);
-
-                lf.len = @intCast(index);
-                lf.lines = @intCast(std.mem.count(u8, lf.buf[0..index], "\n"));
-                return .{ .left = node, .right = right_leaf };
-            },
+            .leaf => return .{ .left = node, .right = try splitLeaf(storage, node, index) },
             .internal => |in| {
                 const left_bytes = in.left_summary.bytes;
                 const left_child = in.left;
                 const right_child = in.right;
 
                 if (index == left_bytes) {
-                    vl.release(.{ .node = node });
+                    storage.nodes.destroy(node);
                     return .{ .left = left_child, .right = right_child };
                 } else if (index < left_bytes) {
-                    const sub = try split(vl, left_child, index);
-                    const new_right = try concat(vl, sub.right, right_child);
-                    vl.release(.{ .node = node });
-                    return .{ .left = sub.left, .right = new_right };
+                    const sub = try split(storage, left_child, index);
+                    return .{
+                        .left = sub.left,
+                        .right = joinWithParent(storage, sub.right.?, right_child, node),
+                    };
                 } else {
-                    const sub = try split(vl, right_child, index - left_bytes);
-                    const new_left = try concat(vl, left_child, sub.left);
-                    vl.release(.{ .node = node });
-                    return .{ .left = new_left, .right = sub.right };
+                    const sub = try split(storage, right_child, index - left_bytes);
+                    return .{
+                        .left = joinWithParent(storage, left_child, sub.left.?, node),
+                        .right = sub.right,
+                    };
                 }
             },
         }
@@ -391,123 +400,185 @@ pub const Node = union(enum) {
 
     // Insert & Delete
 
-    pub fn insert(vl: VariableList, root: *Node, index: usize, text: []const u8) !*Node {
+    pub fn insert(storage: *Storage, root: *Node, index: usize, text: []const u8) !*Node {
         if (text.len == 0) return root;
-        const clamped = @min(index, root.summary().bytes);
+        const len = root.summary().bytes;
+        const clamped = @min(index, len);
 
         if (text.len <= ChunkSize / 2) {
-            return try insertSmall(vl, root, clamped, text);
+            return insertSmall(storage, root, clamped, text);
+        }
+        if (root.* == .leaf and text.len <= ChunkSize - @as(usize, root.leaf.len)) {
+            root.leaf.insert(clamped, text);
+            return root;
         }
 
-        var mid: ?*Node = null;
-        errdefer if (mid) |m| m.deinit(vl);
-
-        var offset: usize = 0;
-        while (offset < text.len) {
-            const end = @min(offset + ChunkSize, text.len);
-            const leaf = try initLeaf(vl, text[offset..end]);
-            errdefer if (mid == null) leaf.deinit(vl);
-            mid = try concat(vl, mid, leaf);
-            offset = end;
+        const middle = try initTree(storage, text);
+        errdefer middle.deinit(storage);
+        if (len == 0) {
+            root.deinit(storage);
+            return middle;
         }
+        if (clamped == 0) return (try concat(storage, middle, root)).?;
+        if (clamped == len) return (try concat(storage, root, middle)).?;
 
-        const parts = try split(vl, root, clamped);
-        const left_mid = try concat(vl, parts.left, mid);
-        return (try concat(vl, left_mid, parts.right)).?;
+        // Reserve both joins before splitting the live tree. The split can
+        // only fail before it changes the tree, when allocating a leaf.
+        const left_parent = try storage.nodes.create(storage.alloc);
+        errdefer storage.nodes.destroy(left_parent);
+        const right_parent = try storage.nodes.create(storage.alloc);
+        errdefer storage.nodes.destroy(right_parent);
+        const parts = try split(storage, root, clamped);
+        const left_mid = joinWithParent(storage, parts.left.?, middle, left_parent);
+        return joinWithParent(storage, left_mid, parts.right.?, right_parent);
     }
 
-    fn insertSmall(vl: VariableList, node: *Node, index: usize, text: []const u8) !*Node {
+    fn insertSmall(storage: *Storage, node: *Node, index: usize, text: []const u8) std.mem.Allocator.Error!*Node {
         switch (node.*) {
             .leaf => |*lf| {
-                const new_len = @as(usize, lf.len) + text.len;
-                const added_lines: u16 = @intCast(std.mem.count(u8, text, "\n"));
-
-                if (new_len <= ChunkSize) {
-                    std.mem.copyBackwards(
-                        u8,
-                        lf.buf[index + text.len .. new_len],
-                        lf.buf[index..lf.len],
-                    );
-                    @memcpy(lf.buf[index .. index + text.len], text);
-                    lf.len = @intCast(new_len);
-                    lf.lines += added_lines;
+                if (text.len <= ChunkSize - @as(usize, lf.len)) {
+                    lf.insert(index, text);
                     return node;
                 }
 
-                var tmp: [ChunkSize * 2]u8 = undefined;
-                @memcpy(tmp[0..index], lf.buf[0..index]);
-                @memcpy(tmp[index .. index + text.len], text);
-                @memcpy(tmp[index + text.len .. new_len], lf.buf[index..lf.len]);
-
-                const mid = new_len / 2;
-                const right_leaf = try initLeaf(vl, tmp[mid..new_len]);
-                errdefer right_leaf.deinit(vl);
-
-                const new_parent = try vl.acquire();
-                @memcpy(lf.buf[0..mid], tmp[0..mid]);
-                lf.len = @intCast(mid);
-                lf.lines = @intCast(std.mem.count(u8, tmp[0..mid], "\n"));
-
-                new_parent.* = .{
-                    .internal = .{
-                        .left = node,
-                        .right = right_leaf,
-                        .left_summary = .{},
-                        .total_summary = .{},
-                        .height = 0,
-                    },
-                };
-                new_parent.update();
-                return new_parent;
+                const parent = try storage.nodes.create(storage.alloc);
+                errdefer storage.nodes.destroy(parent);
+                const mid = lf.len / 2;
+                const right = try splitLeaf(storage, node, mid);
+                if (index <= mid) {
+                    lf.insert(index, text);
+                } else {
+                    right.leaf.insert(index - mid, text);
+                }
+                parent.setInternal(node, right);
+                return parent;
             },
             .internal => |*in| {
                 if (index <= in.left_summary.bytes) {
-                    in.left = try insertSmall(vl, in.left, index, text);
+                    in.left = try insertSmall(storage, in.left, index, text);
                 } else {
-                    in.right = try insertSmall(vl, in.right, index - in.left_summary.bytes, text);
+                    in.right = try insertSmall(storage, in.right, index - in.left_summary.bytes, text);
                 }
                 return rebalance(node);
             },
         }
     }
 
-    pub fn deleteRange(vl: VariableList, root: *Node, start: usize, end: usize) !*Node {
-        if (start >= end or start >= root.summary().bytes) return root;
-        const clamped_end = @min(end, root.summary().bytes);
+    pub fn deleteRange(storage: *Storage, root: *Node, start: usize, end: usize) std.mem.Allocator.Error!*Node {
+        const len = root.summary().bytes;
+        if (start >= end or start >= len) return root;
+        const clamped_end = @min(end, len);
+        if (start == 0 and clamped_end == len) return root.clear(storage);
+        return root.deletePartial(storage, start, clamped_end).?;
+    }
 
-        const first_split = try split(vl, root, start);
-        if (first_split.right == null) return first_split.left.?;
-
-        const second_split = try split(vl, first_split.right.?, clamped_end - start);
-        if (second_split.left) |removed| {
-            removed.deinit(vl);
+    fn deletePartial(node: *Node, storage: *Storage, start: usize, end: usize) ?*Node {
+        if (start == 0 and end == node.summary().bytes) {
+            node.deinit(storage);
+            return null;
         }
+        switch (node.*) {
+            .leaf => |*lf| {
+                const new_len = @as(usize, lf.len) - (end - start);
+                lf.lines -= @intCast(std.mem.count(u8, lf.buf[start..end], "\n"));
+                std.mem.copyForwards(u8, lf.buf[start..new_len], lf.buf[end..lf.len]);
+                lf.len = @intCast(new_len);
+                return node;
+            },
+            .internal => |in| {
+                const left_bytes = in.left_summary.bytes;
+                const left = if (start < left_bytes)
+                    in.left.deletePartial(storage, start, @min(end, left_bytes))
+                else
+                    in.left;
+                const right = if (end > left_bytes)
+                    in.right.deletePartial(storage, start -| left_bytes, end - left_bytes)
+                else
+                    in.right;
 
-        const merged = try concat(vl, first_split.left, second_split.right);
-        return merged orelse try initLeaf(vl, "");
+                if (left != null and right != null) {
+                    return joinWithParent(storage, left.?, right.?, node);
+                }
+                storage.nodes.destroy(node);
+                return left orelse right;
+            },
+        }
     }
 };
 
-test "Rope insert, split, concat, rebalance, and delete" {
-    const alloc = std.testing.allocator;
+test "Rope edits preserve summaries and balance" {
+    var buffer = try TextBuffer.init("Hello world!", std.testing.allocator);
+    defer buffer.deinit();
 
-    var root = try Node.initLeaf(alloc, "Hello world!");
-    defer root.deinit(alloc);
+    buffer.moveCursor(5);
+    try buffer.insert(',');
+    try buffer.insertSlice(" zig");
+    try std.testing.expectEqual(@as(usize, 17), buffer.length());
+    try std.testing.expectEqual(@as(u8, 'z'), buffer.root.byteAt(7));
 
-    root = try Node.insert(alloc, root, 5, ", zig");
-    try std.testing.expectEqual(@as(usize, 17), root.summary().bytes);
-    try std.testing.expectEqual(@as(u8, 'z'), root.byteAt(7));
+    buffer.moveCursor(buffer.length());
+    for (0..150) |_| try buffer.insertSlice("Line of text inside the rope\n");
+    try std.testing.expectEqual(@as(usize, 151), buffer.lineCount());
+    try std.testing.expect(buffer.root.height() <= 6);
 
-    var i: usize = 0;
-    while (i < 150) : (i += 1) {
-        root = try Node.insert(alloc, root, root.summary().bytes, "Line of text inside the rope\n");
+    const before_len = buffer.length();
+    buffer.moveCursor(6);
+    try buffer.deleteForward();
+    try buffer.deleteBackward();
+    try std.testing.expectEqual(before_len - 2, buffer.length());
+    try std.testing.expectEqual(@as(u8, 'z'), buffer.root.byteAt(5));
+}
+
+test "Rope preserves text across pool growth and reuses freed storage" {
+    const prefix = "prefix\n";
+    const suffix = "suffix";
+    const original = prefix ++ suffix;
+    const line = "0123456789abcdef\n";
+    const repeats = 4 * ChunkSize;
+    var expected: [prefix.len + line.len * repeats + suffix.len]u8 = undefined;
+    const pasted = expected[prefix.len..][0 .. line.len * repeats];
+    @memcpy(expected[0..prefix.len], prefix);
+    for (0..repeats) |i| @memcpy(pasted[i * line.len ..][0..line.len], line);
+    @memcpy(expected[expected.len - suffix.len ..], suffix);
+
+    var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var buffer = try TextBuffer.init(original, backing.allocator());
+    defer buffer.deinit();
+
+    for (0..2) |_| {
+        buffer.moveCursor(prefix.len);
+        try buffer.insertSlice(pasted);
+        try std.testing.expectEqual(expected.len, buffer.length());
+        try std.testing.expectEqual(repeats + 2, buffer.lineCount());
+        for (&expected, 0..) |byte, i| try std.testing.expectEqual(byte, buffer.root.byteAt(i));
+
+        backing.fail_index = backing.alloc_index;
+        backing.resize_fail_index = backing.resize_index;
+        buffer.root = try Node.deleteRange(&buffer.storage, buffer.root, prefix.len, buffer.cursor);
+        try std.testing.expectEqual(original.len, buffer.length());
+        for (original, 0..) |byte, i| try std.testing.expectEqual(byte, buffer.root.byteAt(i));
     }
+}
 
-    try std.testing.expectEqual(@as(usize, 150), root.summary().lines);
+test "Rope keeps its text and cursor when allocation fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn paste(alloc: std.mem.Allocator) !void {
+            const prefix = "prefix\n";
+            var original: [prefix.len + ChunkSize]u8 = @splat('x');
+            @memcpy(original[0..prefix.len], prefix);
+            const pasted: [6 * ChunkSize]u8 = @splat('\n');
+            var buffer = try TextBuffer.init(&original, alloc);
+            defer buffer.deinit();
 
-    try std.testing.expect(root.height() <= 6);
-
-    const before_len = root.summary().bytes;
-    root = try Node.deleteRange(alloc, root, 5, 10);
-    try std.testing.expectEqual(before_len - 5, root.summary().bytes);
+            buffer.moveCursor(prefix.len);
+            buffer.insertSlice(&pasted) catch |err| {
+                try std.testing.expectEqual(prefix.len, buffer.cursor);
+                try std.testing.expectEqual(original.len, buffer.length());
+                for (&original, 0..) |byte, i| {
+                    try std.testing.expectEqual(byte, buffer.root.byteAt(i));
+                }
+                return err;
+            };
+        }
+    }.paste, .{});
 }
