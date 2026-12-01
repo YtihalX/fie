@@ -16,6 +16,13 @@ const Storage = struct {
     }
 };
 
+/// A zero-based position. Rows are separated by LF bytes.
+pub const Point = struct {
+    row: usize,
+    /// Byte offset within the row.
+    column: usize,
+};
+
 pub const Rope = struct {
     root: *Node,
     storage: Storage,
@@ -64,6 +71,28 @@ pub const Rope = struct {
     pub fn copyRange(self: *const Self, start: usize, dest: []u8) void {
         std.debug.assert(start <= self.length() and dest.len <= self.length() - start);
         self.root.copyRange(start, dest);
+    }
+
+    /// Convert a byte offset in `[0, length()]` to its point.
+    pub fn offsetToPoint(self: *const Self, offset: usize) Point {
+        const row = self.root.linesBefore(offset);
+        return .{ .row = row, .column = offset - self.root.lineStart(row) };
+    }
+
+    /// Convert a point to its byte offset. `point.row` must be less than
+    /// `lineCount()`, and `point.column` at most that row's length without its LF.
+    pub fn pointToOffset(self: *const Self, point: Point) usize {
+        const start = self.root.lineStart(point.row);
+        // Finding the row's end costs another descent, so check the column
+        // only when safety checks are on.
+        if (std.debug.runtime_safety) {
+            const end = if (point.row + 1 < self.lineCount())
+                self.root.lineStart(point.row + 1) - 1
+            else
+                self.length();
+            std.debug.assert(point.column <= end - start);
+        }
+        return start + point.column;
     }
 };
 
@@ -246,6 +275,56 @@ pub const Node = union(enum) {
                 in.left.copyRange(start, dest[0..from_left]);
                 if (from_left < dest.len) in.right.copyRange(0, dest[from_left..]);
             },
+        }
+    }
+
+    /// Count the LF bytes in `[0, offset)`.
+    fn linesBefore(self: *const Node, offset: usize) usize {
+        std.debug.assert(offset <= self.summary().bytes);
+        var curr = self;
+        var rem = offset;
+        var lines: usize = 0;
+        while (true) {
+            switch (curr.*) {
+                .leaf => |*lf| return lines + std.mem.count(u8, lf.slice()[0..rem], "\n"),
+                .internal => |in| {
+                    if (rem < in.left_summary.bytes) {
+                        curr = in.left;
+                    } else {
+                        rem -= in.left_summary.bytes;
+                        lines += in.left_summary.lines;
+                        curr = in.right;
+                    }
+                },
+            }
+        }
+    }
+
+    /// Find the byte offset where zero-based row `row` starts, just past the
+    /// `row`-th LF.
+    fn lineStart(self: *const Node, row: usize) usize {
+        std.debug.assert(row <= self.summary().lines);
+        if (row == 0) return 0;
+        var curr = self;
+        var rem = row;
+        var offset: usize = 0;
+        while (true) {
+            switch (curr.*) {
+                .leaf => |*lf| {
+                    var index: usize = 0;
+                    for (0..rem) |_| index = std.mem.findScalarPos(u8, lf.slice(), index, '\n').? + 1;
+                    return offset + index;
+                },
+                .internal => |in| {
+                    if (rem <= in.left_summary.lines) {
+                        curr = in.left;
+                    } else {
+                        rem -= in.left_summary.lines;
+                        offset += in.left_summary.bytes;
+                        curr = in.right;
+                    }
+                },
+            }
         }
     }
 
@@ -577,4 +656,30 @@ test "Rope copies byte ranges across leaves" {
     var middle: [2 * ChunkSize]u8 = undefined;
     rope.copyRange(start, &middle);
     try std.testing.expectEqualSlices(u8, text[start..][0..middle.len], &middle);
+}
+
+test "Rope converts offsets and points like a linear scan" {
+    var empty = try Rope.init("", std.testing.allocator);
+    defer empty.deinit();
+    try std.testing.expectEqual(Point{ .row = 0, .column = 0 }, empty.offsetToPoint(0));
+    try std.testing.expectEqual(@as(usize, 0), empty.pointToOffset(.{ .row = 0, .column = 0 }));
+
+    // Leaves split this text at bytes 1024, 2048, and 3072. LFs sit on both
+    // sides of the first split and start the last leaf, the third leaf has
+    // none, and the text ends with an LF.
+    var text: [3 * ChunkSize + 17]u8 = @splat('x');
+    for ([_]usize{ 5, ChunkSize - 1, ChunkSize, 3 * ChunkSize, text.len - 1 }) |i| text[i] = '\n';
+    var rope = try Rope.init(&text, std.testing.allocator);
+    defer rope.deinit();
+
+    var expected: Point = .{ .row = 0, .column = 0 };
+    for (0..text.len + 1) |offset| {
+        try std.testing.expectEqual(expected, rope.offsetToPoint(offset));
+        try std.testing.expectEqual(offset, rope.pointToOffset(expected));
+        if (offset < text.len and text[offset] == '\n') {
+            expected = .{ .row = expected.row + 1, .column = 0 };
+        } else {
+            expected.column += 1;
+        }
+    }
 }

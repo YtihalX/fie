@@ -1,5 +1,6 @@
 const std = @import("std");
 const Rope = @import("rope.zig").Rope;
+pub const Point = @import("rope.zig").Point;
 
 pub const ByteOffset = usize;
 
@@ -92,6 +93,29 @@ pub const Document = struct {
         const bytes = try allocator.alloc(u8, range.end - range.start);
         self.rope.copyRange(range.start, bytes);
         return bytes;
+    }
+
+    /// Convert an offset at a code-point boundary to its point.
+    pub fn offsetToPoint(self: *const Document, offset: ByteOffset) !Point {
+        if (!self.isBoundary(offset)) return error.InvalidOffset;
+        return self.rope.offsetToPoint(offset);
+    }
+
+    /// Convert a point to its offset. The row must exist, and the column must
+    /// be a code-point boundary no further than the row's LF or the end of
+    /// the text.
+    pub fn pointToOffset(self: *const Document, point: Point) !ByteOffset {
+        const line_count = self.lineCount();
+        if (point.row >= line_count) return error.InvalidPoint;
+        const start = self.rope.pointToOffset(.{ .row = point.row, .column = 0 });
+        const end = if (point.row + 1 < line_count)
+            self.rope.pointToOffset(.{ .row = point.row + 1, .column = 0 }) - 1
+        else
+            self.len();
+        if (point.column > end - start) return error.InvalidPoint;
+        const offset = start + point.column;
+        if (!self.isBoundary(offset)) return error.InvalidPoint;
+        return offset;
     }
 
     fn checkRange(self: *const Document, range: Range) error{InvalidRange}!void {
@@ -198,4 +222,22 @@ test "Document finds code-point boundaries across rope leaves" {
     const copy = try doc.slice(.{ .start = 1023, .end = 1025 }, std.testing.allocator);
     defer std.testing.allocator.free(copy);
     try std.testing.expectEqualStrings("é", copy);
+}
+
+test "Document converts offsets and points at code-point boundaries" {
+    // Bytes: 'a' at 0, "é" at 1-2, LF at 3, 'b' at 4, and EOF at 5.
+    var doc = try Document.init("aé\nb", std.testing.allocator);
+    defer doc.deinit();
+
+    try std.testing.expectEqual(Point{ .row = 0, .column = 3 }, try doc.offsetToPoint(3));
+    try std.testing.expectEqual(Point{ .row = 1, .column = 1 }, try doc.offsetToPoint(5));
+    try std.testing.expectEqual(@as(ByteOffset, 3), try doc.pointToOffset(.{ .row = 0, .column = 3 }));
+    try std.testing.expectEqual(@as(ByteOffset, 5), try doc.pointToOffset(.{ .row = 1, .column = 1 }));
+
+    try std.testing.expectError(error.InvalidOffset, doc.offsetToPoint(2));
+    try std.testing.expectError(error.InvalidOffset, doc.offsetToPoint(6));
+    try std.testing.expectError(error.InvalidPoint, doc.pointToOffset(.{ .row = 0, .column = 2 }));
+    try std.testing.expectError(error.InvalidPoint, doc.pointToOffset(.{ .row = 0, .column = 4 }));
+    try std.testing.expectError(error.InvalidPoint, doc.pointToOffset(.{ .row = 1, .column = 2 }));
+    try std.testing.expectError(error.InvalidPoint, doc.pointToOffset(.{ .row = 2, .column = 0 }));
 }
