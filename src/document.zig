@@ -182,3 +182,20 @@ test "Document keeps its state when allocation fails" {
         }
     }.paste, .{});
 }
+
+test "Document finds code-point boundaries across rope leaves" {
+    // Rope.init stores these 2048 bytes in two 1024-byte leaves, so "é"
+    // starts at the end of the first leaf and ends in the second.
+    var text: [2048]u8 = @splat('a');
+    @memcpy(text[1023..1025], "é");
+    var doc = try Document.init(&text, std.testing.allocator);
+    defer doc.deinit();
+    try std.testing.expectEqual(@as(usize, 1024), doc.rope.root.internal.left_summary.bytes);
+
+    try std.testing.expectError(error.InvalidOffset, doc.insert(1024, "x"));
+    try std.testing.expectError(error.InvalidRange, doc.delete(.{ .start = 1023, .end = 1024 }));
+
+    const copy = try doc.slice(.{ .start = 1023, .end = 1025 }, std.testing.allocator);
+    defer std.testing.allocator.free(copy);
+    try std.testing.expectEqualStrings("é", copy);
+}
