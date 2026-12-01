@@ -16,10 +16,9 @@ const Storage = struct {
     }
 };
 
-pub const TextBuffer = struct {
+pub const Rope = struct {
     root: *Node,
     storage: Storage,
-    cursor: usize,
 
     const Self = @This();
 
@@ -31,7 +30,6 @@ pub const TextBuffer = struct {
         return Self{
             .root = root,
             .storage = storage,
-            .cursor = 0,
         };
     }
 
@@ -47,49 +45,25 @@ pub const TextBuffer = struct {
         return self.root.summary().lines + 1;
     }
 
-    pub fn insert(self: *Self, ch: u8) !void {
-        const single = [1]u8{ch};
-        self.root = try Node.insert(&self.storage, self.root, self.cursor, &single);
-        self.cursor += 1;
+    /// Insert at a byte offset in `[0, length()]`.
+    pub fn insert(self: *Self, offset: usize, text: []const u8) std.mem.Allocator.Error!void {
+        self.root = try Node.insert(&self.storage, self.root, offset, text);
     }
 
-    pub fn insertSlice(self: *Self, text: []const u8) !void {
-        self.root = try Node.insert(&self.storage, self.root, self.cursor, text);
-        self.cursor += text.len;
+    /// Delete the half-open byte range `[start, end)`, with `start <= end <= length()`.
+    pub fn deleteRange(self: *Self, start: usize, end: usize) void {
+        self.root = Node.deleteRange(&self.storage, self.root, start, end);
     }
 
-    pub fn deleteBackward(self: *Self) !void {
-        if (self.cursor == 0) return;
-        self.root = try Node.deleteRange(
-            &self.storage,
-            self.root,
-            self.cursor - 1,
-            self.cursor,
-        );
-        self.cursor -= 1;
+    /// Read the byte at `index`, which must be less than `length()`.
+    pub fn byteAt(self: *const Self, index: usize) u8 {
+        return self.root.byteAt(index);
     }
 
-    pub fn deleteForward(self: *Self) !void {
-        if (self.cursor >= self.length()) return;
-        self.root = try Node.deleteRange(
-            &self.storage,
-            self.root,
-            self.cursor,
-            self.cursor + 1,
-        );
-    }
-
-    pub fn moveCursor(self: *Self, pos: usize) void {
-        self.cursor = @min(pos, self.length());
-    }
-
-    pub fn moveCursorRel(self: *Self, rel: isize) void {
-        self.cursor = @min(self.cursor +| rel, self.length());
-        if (rel >= 0) {
-            self.cursor = @min(self.cursor + @as(usize, rel), self.length());
-        } else {
-            self.cursor = self.cursor -| @as(usize, -rel);
-        }
+    /// Copy the byte range `[start, start + dest.len)` into `dest`; it must end at or before `length()`.
+    pub fn copyRange(self: *const Self, start: usize, dest: []u8) void {
+        std.debug.assert(start <= self.length() and dest.len <= self.length() - start);
+        self.root.copyRange(start, dest);
     }
 };
 
@@ -122,7 +96,7 @@ pub const Node = union(enum) {
         len: u16,
         lines: u16,
 
-        pub fn slice(self: *const Leaf) []const u8 {
+        fn slice(self: *const Leaf) []const u8 {
             return self.buf[0..self.len];
         }
 
@@ -139,7 +113,7 @@ pub const Node = union(enum) {
         }
     };
 
-    pub const SplitResult = struct {
+    const SplitResult = struct {
         left: ?*Node,
         right: ?*Node,
     };
@@ -198,7 +172,7 @@ pub const Node = union(enum) {
         node.update();
     }
 
-    pub fn deinit(self: *Node, storage: *Storage) void {
+    fn deinit(self: *Node, storage: *Storage) void {
         switch (self.*) {
             .leaf => |lf| storage.chunks.destroy(lf.buf),
             .internal => |in| {
@@ -209,28 +183,28 @@ pub const Node = union(enum) {
         storage.nodes.destroy(self);
     }
 
-    pub fn summary(self: *const Node) Summary {
+    fn summary(self: *const Node) Summary {
         return switch (self.*) {
             .internal => |in| in.total_summary,
             .leaf => |lf| .{ .bytes = lf.len, .lines = lf.lines },
         };
     }
 
-    pub fn height(self: *const Node) u8 {
+    fn height(self: *const Node) u8 {
         return switch (self.*) {
             .leaf => 1,
             .internal => |in| in.height,
         };
     }
 
-    pub fn balanceFactor(self: *const Node) i16 {
+    fn balanceFactor(self: *const Node) i16 {
         return switch (self.*) {
             .leaf => 0,
             .internal => |in| @as(i16, in.left.height()) - @as(i16, in.right.height()),
         };
     }
 
-    pub fn update(self: *Node) void {
+    fn update(self: *Node) void {
         switch (self.*) {
             .leaf => {},
             .internal => |*in| {
@@ -243,7 +217,7 @@ pub const Node = union(enum) {
         }
     }
 
-    pub fn byteAt(self: *const Node, index: usize) u8 {
+    fn byteAt(self: *const Node, index: usize) u8 {
         std.debug.assert(index < self.summary().bytes);
         var curr = self;
         var rem = index;
@@ -259,6 +233,19 @@ pub const Node = union(enum) {
                     }
                 },
             }
+        }
+    }
+
+    fn copyRange(self: *const Node, start: usize, dest: []u8) void {
+        switch (self.*) {
+            .leaf => |*lf| @memcpy(dest, lf.slice()[start..][0..dest.len]),
+            .internal => |in| {
+                const left_bytes = in.left_summary.bytes;
+                if (start >= left_bytes) return in.right.copyRange(start - left_bytes, dest);
+                const from_left = @min(dest.len, left_bytes - start);
+                in.left.copyRange(start, dest[0..from_left]);
+                if (from_left < dest.len) in.right.copyRange(0, dest[from_left..]);
+            },
         }
     }
 
@@ -288,7 +275,7 @@ pub const Node = union(enum) {
         return y;
     }
 
-    pub fn rebalance(node: *Node) *Node {
+    fn rebalance(node: *Node) *Node {
         node.update();
         const bf = node.balanceFactor();
 
@@ -309,7 +296,7 @@ pub const Node = union(enum) {
 
     // Concat & Split
 
-    pub fn concat(storage: *Storage, left_opt: ?*Node, right_opt: ?*Node) !?*Node {
+    fn concat(storage: *Storage, left_opt: ?*Node, right_opt: ?*Node) !?*Node {
         const left = left_opt orelse return right_opt;
         const right = right_opt orelse return left;
         return try join(storage, left, right, null);
@@ -366,7 +353,7 @@ pub const Node = union(enum) {
         return right;
     }
 
-    pub fn split(storage: *Storage, node: *Node, index: usize) std.mem.Allocator.Error!SplitResult {
+    fn split(storage: *Storage, node: *Node, index: usize) std.mem.Allocator.Error!SplitResult {
         const total = node.summary().bytes;
         if (index == 0) return .{ .left = null, .right = node };
         if (index >= total) return .{ .left = node, .right = null };
@@ -400,16 +387,16 @@ pub const Node = union(enum) {
 
     // Insert & Delete
 
-    pub fn insert(storage: *Storage, root: *Node, index: usize, text: []const u8) !*Node {
-        if (text.len == 0) return root;
+    fn insert(storage: *Storage, root: *Node, index: usize, text: []const u8) std.mem.Allocator.Error!*Node {
         const len = root.summary().bytes;
-        const clamped = @min(index, len);
+        std.debug.assert(index <= len);
+        if (text.len == 0) return root;
 
         if (text.len <= ChunkSize / 2) {
-            return insertSmall(storage, root, clamped, text);
+            return insertSmall(storage, root, index, text);
         }
         if (root.* == .leaf and text.len <= ChunkSize - @as(usize, root.leaf.len)) {
-            root.leaf.insert(clamped, text);
+            root.leaf.insert(index, text);
             return root;
         }
 
@@ -419,8 +406,8 @@ pub const Node = union(enum) {
             root.deinit(storage);
             return middle;
         }
-        if (clamped == 0) return (try concat(storage, middle, root)).?;
-        if (clamped == len) return (try concat(storage, root, middle)).?;
+        if (index == 0) return (try concat(storage, middle, root)).?;
+        if (index == len) return (try concat(storage, root, middle)).?;
 
         // Reserve both joins before splitting the live tree. The split can
         // only fail before it changes the tree, when allocating a leaf.
@@ -428,7 +415,7 @@ pub const Node = union(enum) {
         errdefer storage.nodes.destroy(left_parent);
         const right_parent = try storage.nodes.create(storage.alloc);
         errdefer storage.nodes.destroy(right_parent);
-        const parts = try split(storage, root, clamped);
+        const parts = try split(storage, root, index);
         const left_mid = joinWithParent(storage, parts.left.?, middle, left_parent);
         return joinWithParent(storage, left_mid, parts.right.?, right_parent);
     }
@@ -464,12 +451,12 @@ pub const Node = union(enum) {
         }
     }
 
-    pub fn deleteRange(storage: *Storage, root: *Node, start: usize, end: usize) std.mem.Allocator.Error!*Node {
+    fn deleteRange(storage: *Storage, root: *Node, start: usize, end: usize) *Node {
         const len = root.summary().bytes;
-        if (start >= end or start >= len) return root;
-        const clamped_end = @min(end, len);
-        if (start == 0 and clamped_end == len) return root.clear(storage);
-        return root.deletePartial(storage, start, clamped_end).?;
+        std.debug.assert(start <= end and end <= len);
+        if (start == end) return root;
+        if (start == 0 and end == len) return root.clear(storage);
+        return root.deletePartial(storage, start, end).?;
     }
 
     fn deletePartial(node: *Node, storage: *Storage, start: usize, end: usize) ?*Node {
@@ -507,26 +494,22 @@ pub const Node = union(enum) {
 };
 
 test "Rope edits preserve summaries and balance" {
-    var buffer = try TextBuffer.init("Hello world!", std.testing.allocator);
-    defer buffer.deinit();
+    var rope = try Rope.init("Hello world!", std.testing.allocator);
+    defer rope.deinit();
 
-    buffer.moveCursor(5);
-    try buffer.insert(',');
-    try buffer.insertSlice(" zig");
-    try std.testing.expectEqual(@as(usize, 17), buffer.length());
-    try std.testing.expectEqual(@as(u8, 'z'), buffer.root.byteAt(7));
+    try rope.insert(5, ",");
+    try rope.insert(6, " zig");
+    try std.testing.expectEqual(@as(usize, 17), rope.length());
+    try std.testing.expectEqual(@as(u8, 'z'), rope.byteAt(7));
 
-    buffer.moveCursor(buffer.length());
-    for (0..150) |_| try buffer.insertSlice("Line of text inside the rope\n");
-    try std.testing.expectEqual(@as(usize, 151), buffer.lineCount());
-    try std.testing.expect(buffer.root.height() <= 6);
+    for (0..150) |_| try rope.insert(rope.length(), "Line of text inside the rope\n");
+    try std.testing.expectEqual(@as(usize, 151), rope.lineCount());
+    try std.testing.expect(rope.root.height() <= 6);
 
-    const before_len = buffer.length();
-    buffer.moveCursor(6);
-    try buffer.deleteForward();
-    try buffer.deleteBackward();
-    try std.testing.expectEqual(before_len - 2, buffer.length());
-    try std.testing.expectEqual(@as(u8, 'z'), buffer.root.byteAt(5));
+    const before_len = rope.length();
+    rope.deleteRange(5, 7);
+    try std.testing.expectEqual(before_len - 2, rope.length());
+    try std.testing.expectEqual(@as(u8, 'z'), rope.byteAt(5));
 }
 
 test "Rope preserves text across pool growth and reuses freed storage" {
@@ -542,43 +525,56 @@ test "Rope preserves text across pool growth and reuses freed storage" {
     @memcpy(expected[expected.len - suffix.len ..], suffix);
 
     var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var buffer = try TextBuffer.init(original, backing.allocator());
-    defer buffer.deinit();
+    var rope = try Rope.init(original, backing.allocator());
+    defer rope.deinit();
 
     for (0..2) |_| {
-        buffer.moveCursor(prefix.len);
-        try buffer.insertSlice(pasted);
-        try std.testing.expectEqual(expected.len, buffer.length());
-        try std.testing.expectEqual(repeats + 2, buffer.lineCount());
-        for (&expected, 0..) |byte, i| try std.testing.expectEqual(byte, buffer.root.byteAt(i));
+        try rope.insert(prefix.len, pasted);
+        try std.testing.expectEqual(expected.len, rope.length());
+        try std.testing.expectEqual(repeats + 2, rope.lineCount());
+        for (&expected, 0..) |byte, i| try std.testing.expectEqual(byte, rope.byteAt(i));
 
         backing.fail_index = backing.alloc_index;
         backing.resize_fail_index = backing.resize_index;
-        buffer.root = try Node.deleteRange(&buffer.storage, buffer.root, prefix.len, buffer.cursor);
-        try std.testing.expectEqual(original.len, buffer.length());
-        for (original, 0..) |byte, i| try std.testing.expectEqual(byte, buffer.root.byteAt(i));
+        rope.deleteRange(prefix.len, prefix.len + pasted.len);
+        try std.testing.expectEqual(original.len, rope.length());
+        for (original, 0..) |byte, i| try std.testing.expectEqual(byte, rope.byteAt(i));
     }
 }
 
-test "Rope keeps its text and cursor when allocation fails" {
+test "Rope keeps its text when allocation fails" {
     try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
         fn paste(alloc: std.mem.Allocator) !void {
             const prefix = "prefix\n";
             var original: [prefix.len + ChunkSize]u8 = @splat('x');
             @memcpy(original[0..prefix.len], prefix);
             const pasted: [6 * ChunkSize]u8 = @splat('\n');
-            var buffer = try TextBuffer.init(&original, alloc);
-            defer buffer.deinit();
+            var rope = try Rope.init(&original, alloc);
+            defer rope.deinit();
 
-            buffer.moveCursor(prefix.len);
-            buffer.insertSlice(&pasted) catch |err| {
-                try std.testing.expectEqual(prefix.len, buffer.cursor);
-                try std.testing.expectEqual(original.len, buffer.length());
+            rope.insert(prefix.len, &pasted) catch |err| {
+                try std.testing.expectEqual(original.len, rope.length());
                 for (&original, 0..) |byte, i| {
-                    try std.testing.expectEqual(byte, buffer.root.byteAt(i));
+                    try std.testing.expectEqual(byte, rope.byteAt(i));
                 }
                 return err;
             };
         }
     }.paste, .{});
+}
+
+test "Rope copies byte ranges across leaves" {
+    var text: [3 * ChunkSize + 17]u8 = undefined;
+    for (&text, 0..) |*byte, i| byte.* = 'a' + @as(u8, @intCast(i % 23));
+    var rope = try Rope.init(&text, std.testing.allocator);
+    defer rope.deinit();
+
+    var all: [text.len]u8 = undefined;
+    rope.copyRange(0, &all);
+    try std.testing.expectEqualSlices(u8, &text, &all);
+
+    const start = ChunkSize / 2;
+    var middle: [2 * ChunkSize]u8 = undefined;
+    rope.copyRange(start, &middle);
+    try std.testing.expectEqualSlices(u8, text[start..][0..middle.len], &middle);
 }
