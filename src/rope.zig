@@ -73,6 +73,14 @@ pub const Rope = struct {
         self.root.copyRange(start, dest);
     }
 
+    /// The bytes from `offset` to the end of the leaf that holds them, read in
+    /// place. `offset` must be at most `length()`; the result is empty only at
+    /// `length()`. Any edit invalidates the result.
+    pub fn chunkAt(self: *const Self, offset: usize) []const u8 {
+        std.debug.assert(offset <= self.length());
+        return self.root.chunkAt(offset);
+    }
+
     /// Convert a byte offset in `[0, length()]` to its point.
     pub fn offsetToPoint(self: *const Self, offset: usize) Point {
         const row = self.root.linesBefore(offset);
@@ -275,6 +283,24 @@ pub const Node = union(enum) {
                 in.left.copyRange(start, dest[0..from_left]);
                 if (from_left < dest.len) in.right.copyRange(0, dest[from_left..]);
             },
+        }
+    }
+
+    fn chunkAt(self: *const Node, offset: usize) []const u8 {
+        var curr = self;
+        var rem = offset;
+        while (true) {
+            switch (curr.*) {
+                .leaf => |*lf| return lf.slice()[rem..],
+                .internal => |in| {
+                    if (rem < in.left_summary.bytes) {
+                        curr = in.left;
+                    } else {
+                        rem -= in.left_summary.bytes;
+                        curr = in.right;
+                    }
+                },
+            }
         }
     }
 
@@ -656,6 +682,25 @@ test "Rope copies byte ranges across leaves" {
     var middle: [2 * ChunkSize]u8 = undefined;
     rope.copyRange(start, &middle);
     try std.testing.expectEqualSlices(u8, text[start..][0..middle.len], &middle);
+}
+
+test "Rope reads its text in place one leaf at a time" {
+    var text: [3 * ChunkSize + 17]u8 = undefined;
+    for (&text, 0..) |*byte, i| byte.* = 'a' + @as(u8, @intCast(i % 23));
+    var rope = try Rope.init(&text, std.testing.allocator);
+    defer rope.deinit();
+
+    // Starting inside a leaf returns the rest of that leaf.
+    try std.testing.expectEqualSlices(u8, text[10..ChunkSize], rope.chunkAt(10));
+
+    var offset: usize = 10;
+    while (offset < text.len) {
+        const chunk = rope.chunkAt(offset);
+        try std.testing.expect(chunk.len > 0);
+        try std.testing.expectEqualSlices(u8, text[offset..][0..chunk.len], chunk);
+        offset += chunk.len;
+    }
+    try std.testing.expectEqual(@as(usize, 0), rope.chunkAt(text.len).len);
 }
 
 test "Rope converts offsets and points like a linear scan" {

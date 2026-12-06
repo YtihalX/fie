@@ -87,12 +87,18 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    mod.addImport("tree-sitter", tree_sitter.module("tree_sitter"));
     exe.root_module.addImport("tree-sitter", tree_sitter.module("tree_sitter"));
 
-    exe.root_module.addIncludePath(b.path("vendor/tree-sitter-zig/src"));
-    exe.root_module.addCSourceFile(.{
+    // The Zig grammar and its highlight query live in the library so its
+    // tests can parse Zig; executables reach the grammar through `mod`.
+    mod.addIncludePath(b.path("vendor/tree-sitter-zig/src"));
+    mod.addCSourceFile(.{
         .file = b.path("vendor/tree-sitter-zig/src/parser.c"),
         .flags = &.{"-std=c11"},
+    });
+    mod.addAnonymousImport("zig_highlights", .{
+        .root_source_file = b.path("vendor/tree-sitter-zig/queries/highlights.scm"),
     });
 
     // This declares intent for the executable to be installed into the
