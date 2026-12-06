@@ -18,7 +18,7 @@ Read the [project map and invariants](README.md) before proposing a change.
 2. Implement and check only the approved change, including its tests and
    knowledge updates where needed. If the intended behavior or scope needs
    to change, explain why and get approval before proceeding.
-3. Don't print the diff. Give the command that shows it, including any new
+3. Don't print the diff. Give the command that shows it using `delta`, including any new
    files, and explain what changed, what the check established, and what
    remains uncertain. Wait for the maintainer to accept it before starting
    the next change.

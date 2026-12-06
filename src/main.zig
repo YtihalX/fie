@@ -4,8 +4,10 @@ const ts = @import("tree-sitter");
 
 extern fn tree_sitter_zig() callconv(.c) *ts.Language;
 const source_code =
-    \\ pub fn add(a: i32, b: i32) i32 {
-    \\ return a + b;
+    \\ const std = @import("std");
+    \\ pub fn clamp(x: i32, max: i32) i32 {
+    \\    if (x > max) return max;
+    \\    return x;
     \\}
 ;
 
@@ -40,7 +42,11 @@ pub fn main(init: std.process.Init) !void {
         \\  (parameters
         \\    (parameter
         \\      name: (identifier) @param_name
-        \\      type: (builtin_type) @param_type)))
+        \\      type: (builtin_type) @param_type)
+        \\    (parameter
+        \\      name: (identifier) @param_name
+        \\      type: (builtin_type) @param_type)
+        \\ ))
         \\(binary_expression
         \\  left: (identifier) @lhs
         \\  right: (identifier) @rhs)
