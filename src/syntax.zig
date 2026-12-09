@@ -517,6 +517,20 @@ fn expectSameTree(expected: *const ts.Tree, actual: *const ts.Tree) !void {
     }
 }
 
+/// Fail unless `syntax`, kept in step with `doc` through `edit`, has the
+/// tree and highlights of a fresh parse of `doc`.
+fn expectMatchesFreshParse(grammar: *const Grammar, syntax: *Syntax, doc: *const Document) !void {
+    const gpa = std.testing.allocator;
+    var fresh = try Syntax.init(grammar, doc);
+    defer fresh.deinit(gpa);
+    try expectSameTree(fresh.tree, syntax.tree);
+    const expected = try render(&fresh, doc, null);
+    defer gpa.free(expected);
+    const actual = try render(syntax, doc, null);
+    defer gpa.free(actual);
+    try std.testing.expectEqualStrings(expected, actual);
+}
+
 fn expectSpans(rendered: []const u8, comptime spans: []const u8) !void {
     if (std.mem.indexOf(u8, rendered, "\n" ++ spans ++ "\n") == null) {
         std.debug.print("expected spans\n{s}\nin{s}", .{ spans, rendered });
@@ -593,8 +607,8 @@ test "Syntax.edit matches a fresh parse" {
     var syntax = try Syntax.init(&grammar, &doc);
     defer syntax.deinit(gpa);
 
-    // Each step edits just before the first occurrence of `before`. Every
-    // step leaves valid Zig, so the trees can't differ by error recovery.
+    // Each step edits just before the first occurrence of `before` and
+    // leaves valid Zig; the next test covers code with errors.
     const Step = struct { before: []const u8, delete: usize = 0, insert: []const u8 = "" };
     const steps = [_]Step{
         // Shifts the rest of row 0 right by two byte columns.
@@ -618,19 +632,39 @@ test "Syntax.edit matches a fresh parse" {
             try doc.insert(at, step.insert);
         try syntax.edit(&doc, change.?);
 
-        var fresh = try Syntax.init(&grammar, &doc);
-        defer fresh.deinit(gpa);
-        try expectSameTree(fresh.tree, syntax.tree);
-        const expected = try render(&fresh, &doc, null);
-        defer gpa.free(expected);
-        const actual = try render(&syntax, &doc, null);
-        defer gpa.free(actual);
-        try std.testing.expectEqualStrings(expected, actual);
+        try expectMatchesFreshParse(&grammar, &syntax, &doc);
     }
 
     const rendered = try render(&syntax, &doc, null);
     defer gpa.free(rendered);
     try expectSpans(rendered, "AB=constant");
+}
+
+test "Syntax.edit matches a fresh parse while code is malformed" {
+    const gpa = std.testing.allocator;
+    var grammar = try Grammar.init(gpa, tree_sitter_zig(), zig_highlights);
+    defer grammar.deinit(gpa);
+    var doc = try Document.init("const x = 123;\nfn f() void {}\n", gpa);
+    defer doc.deinit();
+    var syntax = try Syntax.init(&grammar, &doc);
+    defer syntax.deinit(gpa);
+
+    // Every state but the last is malformed. At `const x =` the parser reads
+    // the next line as the missing value, and the string stays open for six
+    // keystrokes.
+    var end: usize = "const x = 123;".len;
+    while (end > "const x =".len) : (end -= 1) {
+        try syntax.edit(&doc, (try doc.delete(.{ .start = end - 1, .end = end })).?);
+        try expectMatchesFreshParse(&grammar, &syntax, &doc);
+    }
+    for (" \"hello\";", "const x =".len..) |byte, at| {
+        try syntax.edit(&doc, (try doc.insert(at, &.{byte})).?);
+        try expectMatchesFreshParse(&grammar, &syntax, &doc);
+    }
+
+    const text = try doc.slice(.{ .start = 0, .end = doc.len() }, gpa);
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings("const x = \"hello\";\nfn f() void {}\n", text);
 }
 
 test "Syntax ignores captures that name no highlight id" {
