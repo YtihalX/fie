@@ -5,9 +5,10 @@ to combine the editor with coding agents. The architecture is not yet settled.
 
 `Document` wraps the rope with byte-offset edits that keep the text valid
 UTF-8. `Rope` and `Document` convert byte offsets to and from row/column
-points, which Tree-sitter edits will need. `Syntax` parses a document with
+points, which Tree-sitter edits need. `Syntax` parses a document with
 Tree-sitter and turns highlight query captures into non-overlapping
-highlight spans.
+highlight spans. `Selections` hold a user's or agent's selections over a
+document and follow its edits.
 
 ## Current rope behavior
 
@@ -112,3 +113,28 @@ The tests use the vendored Zig grammar and its highlight query.
   past the end fails with `InvalidRange`.
 - **Zig allocators don't track Tree-sitter memory.** The parser, tree,
   query and cursor allocate with Tree-sitter's libc allocator.
+
+## Current selection behavior
+
+The implementation and tests live together in
+[src/selection.zig](src/selection.zig).
+
+- **A cursor sits between bytes.** A `Selection` has an `anchor` where it
+  started and a `head` that moves, both byte offsets at code-point
+  boundaries. An empty selection is a cursor, and `range` gives the
+  half-open selected bytes whichever way the selection points.
+- **Selections live outside `Document`.** Each user or agent keeps its own,
+  and every `Change` must be mapped through all of them.
+- **Selections follow edits they didn't make.** `map` leaves offsets before
+  the edit alone and shifts the ones after it. An offset in deleted text
+  moves to the deletion's start. A cursor stays before text inserted at it,
+  and a non-empty selection never grows from text inserted at its edges.
+  Direction is kept. The command that made an edit places its own selection
+  itself.
+- **`Selections` is a sorted set with a primary.** It holds at least one
+  selection, sorted by start. Selections that overlap merge, and so do
+  selections that touch when one is empty; non-empty selections that touch
+  stay apart. A merged selection takes the primary's direction when the
+  primary is non-empty and part of it, and otherwise the direction of its
+  last non-empty part. `add` makes the new selection the primary, and the
+  primary stays on whatever it merges into.

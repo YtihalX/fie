@@ -2,6 +2,7 @@ pub const rope = @import("rope.zig");
 pub const document = @import("document.zig");
 pub const highlight = @import("highlight.zig");
 pub const syntax = @import("syntax.zig");
+pub const selection = @import("selection.zig");
 const std = @import("std");
 
 test {
@@ -9,4 +10,5 @@ test {
     _ = document;
     _ = highlight;
     _ = syntax;
+    _ = selection;
 }
