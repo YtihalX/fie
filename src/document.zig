@@ -10,11 +10,19 @@ pub const Range = struct {
     end: ByteOffset,
 };
 
-/// One applied edit: `[start, old_end)` before the edit became `[start, new_end)` after it.
+/// One applied edit: `[start, old_end)` before the edit became
+/// `[start, new_end)` after it. The points give the same three offsets as
+/// rows and byte columns: `start_point` and `old_end_point` in the text
+/// before the edit, `new_end_point` in the text after it. A delete's
+/// `old_end_point` can't be recovered once its text is gone, so the edit
+/// records it.
 pub const Change = struct {
     start: ByteOffset,
     old_end: ByteOffset,
     new_end: ByteOffset,
+    start_point: Point,
+    old_end_point: Point,
+    new_end_point: Point,
     /// The document version after the edit.
     version: u64,
 };
@@ -57,6 +65,7 @@ pub const Document = struct {
         if (text.len == 0) return null;
 
         const version = std.math.add(u64, self.version, 1) catch return error.VersionOverflow;
+        const start_point = self.rope.offsetToPoint(offset);
         try self.rope.insert(offset, text);
         self.version = version;
         self.dirty = true;
@@ -64,6 +73,9 @@ pub const Document = struct {
             .start = offset,
             .old_end = offset,
             .new_end = offset + text.len,
+            .start_point = start_point,
+            .old_end_point = start_point,
+            .new_end_point = self.rope.offsetToPoint(offset + text.len),
             .version = version,
         };
     }
@@ -75,6 +87,8 @@ pub const Document = struct {
         if (range.start == range.end) return null;
 
         const version = std.math.add(u64, self.version, 1) catch return error.VersionOverflow;
+        const start_point = self.rope.offsetToPoint(range.start);
+        const old_end_point = self.rope.offsetToPoint(range.end);
         self.rope.deleteRange(range.start, range.end);
         self.version = version;
         self.dirty = true;
@@ -82,6 +96,9 @@ pub const Document = struct {
             .start = range.start,
             .old_end = range.end,
             .new_end = range.start,
+            .start_point = start_point,
+            .old_end_point = old_end_point,
+            .new_end_point = start_point,
             .version = version,
         };
     }
@@ -139,20 +156,47 @@ test "Document edits report byte spans and advance the version" {
     try std.testing.expectEqual(@as(u64, 0), doc.version);
     try std.testing.expect(!doc.dirty);
 
-    try std.testing.expectEqual(
-        @as(?Change, .{ .start = 6, .old_end = 6, .new_end = 13, .version = 1 }),
-        try doc.insert(6, " wörld"),
-    );
-    try std.testing.expectEqual(
-        @as(?Change, .{ .start = 1, .old_end = 3, .new_end = 1, .version = 2 }),
-        try doc.delete(.{ .start = 1, .end = 3 }),
-    );
+    try std.testing.expectEqual(@as(?Change, .{
+        .start = 6,
+        .old_end = 6,
+        .new_end = 13,
+        .start_point = .{ .row = 0, .column = 6 },
+        .old_end_point = .{ .row = 0, .column = 6 },
+        .new_end_point = .{ .row = 0, .column = 13 },
+        .version = 1,
+    }), try doc.insert(6, " wörld"));
+    try std.testing.expectEqual(@as(?Change, .{
+        .start = 1,
+        .old_end = 3,
+        .new_end = 1,
+        .start_point = .{ .row = 0, .column = 1 },
+        .old_end_point = .{ .row = 0, .column = 3 },
+        .new_end_point = .{ .row = 0, .column = 1 },
+        .version = 2,
+    }), try doc.delete(.{ .start = 1, .end = 3 }));
     try std.testing.expectEqual(@as(u64, 2), doc.version);
     try std.testing.expect(doc.dirty);
 
     const text = try doc.slice(.{ .start = 0, .end = doc.len() }, std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings("hllo wörld", text);
+}
+
+test "Document reports the points of each edit" {
+    var doc = try Document.init("ab\ncd", std.testing.allocator);
+    defer doc.deinit();
+
+    // Offset 3 starts row 1 before the delete and is (0, 3) after it.
+    const deleted = (try doc.delete(.{ .start = 2, .end = 3 })).?;
+    try std.testing.expectEqual(Point{ .row = 0, .column = 2 }, deleted.start_point);
+    try std.testing.expectEqual(Point{ .row = 1, .column = 0 }, deleted.old_end_point);
+    try std.testing.expectEqual(Point{ .row = 0, .column = 2 }, deleted.new_end_point);
+
+    // "abcd" becomes "ax\nybcd".
+    const inserted = (try doc.insert(1, "x\ny")).?;
+    try std.testing.expectEqual(Point{ .row = 0, .column = 1 }, inserted.start_point);
+    try std.testing.expectEqual(Point{ .row = 0, .column = 1 }, inserted.old_end_point);
+    try std.testing.expectEqual(Point{ .row = 1, .column = 1 }, inserted.new_end_point);
 }
 
 test "Document rejects invalid edits and ignores empty ones" {

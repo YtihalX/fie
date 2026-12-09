@@ -49,8 +49,10 @@ The implementation and tests live together in
   offset must fall on a code-point boundary.
 - **Only nonempty edits are changes.** A valid empty insert or delete
   returns `null`. A nonempty edit advances `version` once, sets `dirty`,
-  and returns a `Change` with the edited byte span before and after.
-  `Change` carries no text.
+  and returns a `Change`. `Change` gives the edit's start, old end and new
+  end both as byte offsets and as points, the six values a Tree-sitter edit
+  takes. It records the old end's point because a delete removes the text
+  needed to compute it afterwards. `Change` carries no text.
 - **Failed edits leave the document unchanged.** This includes allocation
   failure and version overflow.
 - **Slices are copies.** `slice` allocates with the caller's allocator, and
@@ -91,10 +93,18 @@ The tests use the vendored Zig grammar and its highlight query.
   `[...]` sets with ranges, `*` and `+`, and `^` and `$` anchors work as in
   Lua: a repeat tries the longest run first, and an unanchored pattern
   matches anywhere. Anything else fails with `UnsupportedPattern`.
-- **`Syntax` parses its document once.** It reads the rope in place and
-  records the document version. Nothing updates the tree after edits yet,
-  so `highlights` asserts the version is unchanged. A document over 4 GiB
-  fails with `DocumentTooLarge`, because Tree-sitter offsets are 32-bit.
+- **`Syntax` follows edits.** `init` parses the whole document and records
+  its version. After each document edit, and before the next, `edit` takes
+  that edit's `Change`, updates the tree to match, and reparses, reusing the
+  parts the edit didn't touch. A change that isn't the document's next
+  version is a caller bug, and `highlights` asserts the tree is at the
+  document's version.
+- **Tree-sitter reads the rope in place.** Every chunk it gets holds whole
+  code points: a code point that leaves split is copied whole, because
+  Tree-sitter lexes a cut-off code point as invalid bytes.
+- **Documents stay under 4 GiB.** Tree-sitter offsets are 32-bit, so `init`
+  and `edit` fail with `DocumentTooLarge` past that. A failed `edit` leaves
+  the tree at the old version, and the `Syntax` can only be deinitialized.
 - **Highlights don't overlap.** `highlights` returns the spans in a range,
   sorted and cut to the range, with adjacent spans of the same id merged.
   A node inside another wins over it. On the same byte range the later

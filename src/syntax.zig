@@ -4,6 +4,7 @@ const Allocator = std.mem.Allocator;
 const document = @import("document.zig");
 const Document = document.Document;
 const Range = document.Range;
+const Change = document.Change;
 const Rope = @import("rope.zig").Rope;
 const highlight = @import("highlight.zig");
 const HighlightId = highlight.HighlightId;
@@ -64,8 +65,7 @@ pub const Grammar = struct {
     }
 };
 
-/// A document's syntax tree, parsed when the `Syntax` is created. Nothing
-/// updates the tree after edits yet.
+/// A document's syntax tree, kept in step with the document through `edit`.
 pub const Syntax = struct {
     grammar: *const Grammar,
     parser: *ts.Parser,
@@ -93,17 +93,15 @@ pub const Syntax = struct {
         }
     };
 
-    /// Parse all of `doc`, reading the rope in place. Fails with
-    /// `error.DocumentTooLarge` past 4 GiB, the limit of tree-sitter's 32-bit
-    /// byte offsets.
+    /// Parse all of `doc`, reading the rope in place except where leaves split
+    /// a code point. Fails with `error.DocumentTooLarge` past 4 GiB, the limit
+    /// of tree-sitter's 32-bit byte offsets.
     pub fn init(grammar: *const Grammar, doc: *const Document) !Syntax {
         if (doc.len() > std.math.maxInt(u32)) return error.DocumentTooLarge;
         const parser = ts.Parser.create();
         errdefer parser.destroy();
         try parser.setLanguage(grammar.language);
-        // Parsing fails only without a language or after cancellation, and
-        // this parser has a language and no progress callback.
-        const tree = parser.parse(.{ .payload = @constCast(&doc.rope), .read = readRope }, null).?;
+        const tree = parseDocument(parser, doc, null);
         return .{
             .grammar = grammar,
             .parser = parser,
@@ -111,6 +109,31 @@ pub const Syntax = struct {
             .version = doc.version,
             .cursor = ts.QueryCursor.create(),
         };
+    }
+
+    /// Apply `change`, the edit that took `doc` from `self.version` to
+    /// `change.version`, then reparse, reusing the parts of the tree the edit
+    /// didn't touch. Call it after every document edit, before the next one.
+    /// Fails with `error.DocumentTooLarge` when the edit grew `doc` past
+    /// 4 GiB; the tree then still describes the old version, and the
+    /// `Syntax` can only be deinitialized.
+    pub fn edit(self: *Syntax, doc: *const Document, change: Change) error{DocumentTooLarge}!void {
+        std.debug.assert(change.version == self.version + 1 and doc.version == change.version);
+        if (doc.len() > std.math.maxInt(u32)) return error.DocumentTooLarge;
+        // The old length fit in u32, so `old_end` does too, and rows and
+        // columns are never larger than byte offsets.
+        self.tree.edit(.{
+            .start_byte = @intCast(change.start),
+            .old_end_byte = @intCast(change.old_end),
+            .new_end_byte = @intCast(change.new_end),
+            .start_point = tsPoint(change.start_point),
+            .old_end_point = tsPoint(change.old_end_point),
+            .new_end_point = tsPoint(change.new_end_point),
+        });
+        const tree = parseDocument(self.parser, doc, self.tree);
+        self.tree.destroy();
+        self.tree = tree;
+        self.version = change.version;
     }
 
     pub fn deinit(self: *Syntax, gpa: Allocator) void {
@@ -228,14 +251,55 @@ const Painter = struct {
     }
 };
 
-/// Tree-sitter's read callback: the rest of the rope leaf at `byte_index`,
-/// or an empty chunk at or past the end.
-fn readRope(payload: ?*anyopaque, byte_index: u32, _: ts.Point, bytes_read: *u32) callconv(.c) [*c]const u8 {
-    const rope: *const Rope = @ptrCast(@alignCast(payload.?));
-    const chunk = if (byte_index < rope.length()) rope.chunkAt(byte_index) else "";
-    bytes_read.* = @intCast(chunk.len);
-    return chunk.ptr;
+/// Parse `doc`, reusing `old`, which must already be edited to match `doc`.
+fn parseDocument(parser: *ts.Parser, doc: *const Document, old: ?*const ts.Tree) *ts.Tree {
+    // Parsing fails only without a language or after cancellation, and the
+    // parser has a language and no progress callback. It finishes before this
+    // returns, so `input` can live on the stack.
+    var input: RopeInput = .{ .rope = &doc.rope };
+    return parser.parse(.{ .payload = &input, .read = RopeInput.read }, old).?;
 }
+
+fn tsPoint(point: document.Point) ts.Point {
+    return .{ .row = @intCast(point.row), .column = @intCast(point.column) };
+}
+
+/// What tree-sitter reads a document through. Every chunk holds whole code
+/// points, because tree-sitter decodes a code point cut off at the end of a
+/// chunk as invalid bytes.
+const RopeInput = struct {
+    rope: *const Rope,
+    /// Holds a code point that rope leaves split, until the next read.
+    split: [4]u8 = undefined,
+
+    /// Tree-sitter's read callback. `byte_index` must be a code-point
+    /// boundary: tree-sitter reads where a chunk ended or where a token or
+    /// reused node starts, and in valid UTF-8 text those are boundaries.
+    fn read(payload: ?*anyopaque, byte_index: u32, _: ts.Point, bytes_read: *u32) callconv(.c) [*c]const u8 {
+        const self: *RopeInput = @ptrCast(@alignCast(payload.?));
+        const chunk = self.chunkAt(byte_index);
+        bytes_read.* = @intCast(chunk.len);
+        return chunk.ptr;
+    }
+
+    /// The rest of the leaf at `offset` without a cut-off last code point,
+    /// or, when the leaf cuts off its first code point, that code point
+    /// copied whole into `split`. Empty at or past the end.
+    fn chunkAt(self: *RopeInput, offset: usize) []const u8 {
+        if (offset >= self.rope.length()) return "";
+        const leaf = self.rope.chunkAt(offset);
+        // UTF-8 continuation bytes have the form 0b10xxxxxx.
+        std.debug.assert((leaf[0] & 0xC0) != 0x80);
+        // `leaf` starts at a code-point boundary, so a lead byte stops this.
+        var last = leaf.len - 1;
+        while ((leaf[last] & 0xC0) == 0x80) last -= 1;
+        const len = std.unicode.utf8ByteSequenceLength(leaf[last]) catch unreachable;
+        if (last + len <= leaf.len) return leaf;
+        if (last > 0) return leaf[0..last];
+        self.rope.copyRange(offset, self.split[0..len]);
+        return self.split[0..len];
+    }
+};
 
 /// A text check on one capture. A match passes when every node of that
 /// capture passes; a match without the capture passes.
@@ -389,9 +453,7 @@ const LuaPattern = struct {
 
 extern fn tree_sitter_zig() callconv(.c) *const ts.Language;
 
-/// Highlight `source` with `query_source` and render each span as
-/// "text=id" on its own line, with a leading newline so tests can look up
-/// one span as "\ntext=id\n".
+/// Highlight `source` with `query_source` and render it like `render`.
 fn renderHighlights(query_source: []const u8, source: []const u8, range: ?Range) ![]u8 {
     const gpa = std.testing.allocator;
     var grammar = try Grammar.init(gpa, tree_sitter_zig(), query_source);
@@ -400,17 +462,59 @@ fn renderHighlights(query_source: []const u8, source: []const u8, range: ?Range)
     defer doc.deinit();
     var syntax = try Syntax.init(&grammar, &doc);
     defer syntax.deinit(gpa);
+    return render(&syntax, &doc, range);
+}
+
+/// Render each highlight in `range`, or the whole document, as "text=id" on
+/// its own line, with a leading newline so tests can look up one span as
+/// "\ntext=id\n".
+fn render(syntax: *Syntax, doc: *const Document, range: ?Range) ![]u8 {
+    const gpa = std.testing.allocator;
     var spans: std.ArrayList(Highlight) = .empty;
     defer spans.deinit(gpa);
-    try syntax.highlights(gpa, &doc, range orelse .{ .start = 0, .end = doc.len() }, &spans);
+    try syntax.highlights(gpa, doc, range orelse .{ .start = 0, .end = doc.len() }, &spans);
 
     var rendered: std.ArrayList(u8) = .empty;
     errdefer rendered.deinit(gpa);
     try rendered.append(gpa, '\n');
     for (spans.items) |span| {
-        try rendered.print(gpa, "{s}={t}\n", .{ source[span.range.start..span.range.end], span.id });
+        const text = try doc.slice(span.range, gpa);
+        defer gpa.free(text);
+        try rendered.print(gpa, "{s}={t}\n", .{ text, span.id });
     }
     return rendered.toOwnedSlice(gpa);
+}
+
+/// Fail unless both trees have the same nodes with the same byte and point
+/// ranges.
+fn expectSameTree(expected: *const ts.Tree, actual: *const ts.Tree) !void {
+    var want = expected.walk();
+    defer want.destroy();
+    var got = actual.walk();
+    defer got.destroy();
+    while (true) {
+        const a = want.node();
+        const b = got.node();
+        try std.testing.expectEqualStrings(a.kind(), b.kind());
+        try std.testing.expectEqual(a.startByte(), b.startByte());
+        try std.testing.expectEqual(a.endByte(), b.endByte());
+        try std.testing.expectEqual(a.startPoint(), b.startPoint());
+        try std.testing.expectEqual(a.endPoint(), b.endPoint());
+
+        // Step in preorder: the first child, else the next sibling of the
+        // nearest node that has one.
+        const down = want.gotoFirstChild();
+        try std.testing.expectEqual(down, got.gotoFirstChild());
+        if (down) continue;
+        while (true) {
+            const next = want.gotoNextSibling();
+            try std.testing.expectEqual(next, got.gotoNextSibling());
+            if (next) break;
+            const up = want.gotoParent();
+            try std.testing.expectEqual(up, got.gotoParent());
+            if (!up) return;
+        }
+    }
 }
 
 fn expectSpans(rendered: []const u8, comptime spans: []const u8) !void {
@@ -450,6 +554,83 @@ test "Syntax splits a node around the nodes inside it" {
     const rendered = try renderHighlights(zig_highlights, "const s = \"a\\nb\";", null);
     defer std.testing.allocator.free(rendered);
     try expectSpans(rendered, "\"a=string\n\\n=string.escape\nb\"=string");
+}
+
+test "Syntax parses a code point that rope leaves split" {
+    // A 1028-byte text fills a 1024-byte leaf and starts a second one, so
+    // "é" (bytes 1023-1024) starts at the end of the first leaf.
+    var source: [1028]u8 = @splat('x');
+    @memcpy(source[0..2], "//");
+    source[1011] = '\n';
+    @memcpy(source[1012..], "const c = 'é';\n");
+    const gpa = std.testing.allocator;
+    var doc = try Document.init(&source, gpa);
+    defer doc.deinit();
+    try std.testing.expectEqual(@as(usize, 1024), doc.rope.chunkAt(0).len);
+
+    var grammar = try Grammar.init(gpa, tree_sitter_zig(), zig_highlights);
+    defer grammar.deinit(gpa);
+    var syntax = try Syntax.init(&grammar, &doc);
+    defer syntax.deinit(gpa);
+    // A split "é" lexes as two invalid bytes, and the character literal
+    // gets an ERROR node; its highlight would not change.
+    try std.testing.expect(!syntax.tree.rootNode().hasError());
+}
+
+test "Syntax.edit matches a fresh parse" {
+    const gpa = std.testing.allocator;
+    var grammar = try Grammar.init(gpa, tree_sitter_zig(), zig_highlights);
+    defer grammar.deinit(gpa);
+    var doc = try Document.init(
+        \\const s = "x"; const ab = 1;
+        \\fn foo() void {
+        \\    _ = ab;
+        \\}
+        \\fn bar() void {}
+        \\
+    , gpa);
+    defer doc.deinit();
+    var syntax = try Syntax.init(&grammar, &doc);
+    defer syntax.deinit(gpa);
+
+    // Each step edits just before the first occurrence of `before`. Every
+    // step leaves valid Zig, so the trees can't differ by error recovery.
+    const Step = struct { before: []const u8, delete: usize = 0, insert: []const u8 = "" };
+    const steps = [_]Step{
+        // Shifts the rest of row 0 right by two byte columns.
+        .{ .before = "\"; const", .insert = "é" },
+        // Joins rows 1 and 2, so the old end is a row below the start.
+        .{ .before = "\n    _", .delete = 5 },
+        // Adds a row above `bar`.
+        .{ .before = "fn bar", .insert = "const c = 2;\n" },
+        // Renames `ab` to `AB` in two edits, so `@constant`'s
+        // `#lua-match?` passes.
+        .{ .before = "ab = 1", .insert = "AB" },
+        .{ .before = "ab = 1", .delete = 2 },
+    };
+    for (steps) |step| {
+        const text = try doc.slice(.{ .start = 0, .end = doc.len() }, gpa);
+        defer gpa.free(text);
+        const at = std.mem.indexOf(u8, text, step.before).?;
+        const change = if (step.delete > 0)
+            try doc.delete(.{ .start = at, .end = at + step.delete })
+        else
+            try doc.insert(at, step.insert);
+        try syntax.edit(&doc, change.?);
+
+        var fresh = try Syntax.init(&grammar, &doc);
+        defer fresh.deinit(gpa);
+        try expectSameTree(fresh.tree, syntax.tree);
+        const expected = try render(&fresh, &doc, null);
+        defer gpa.free(expected);
+        const actual = try render(&syntax, &doc, null);
+        defer gpa.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+
+    const rendered = try render(&syntax, &doc, null);
+    defer gpa.free(rendered);
+    try expectSpans(rendered, "AB=constant");
 }
 
 test "Syntax ignores captures that name no highlight id" {
