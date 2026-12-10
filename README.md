@@ -62,12 +62,19 @@ The implementation and tests live together in
   `InvalidOffset` for an offset past the end or inside a code point.
   `pointToOffset` returns `InvalidPoint` for a missing row, a column past
   the row's LF or the end of the text, or a column inside a code point.
-- **Movement steps over characters and lines.** `nextBoundary` and
-  `previousBoundary` step over one character: a code point, with `\r\n`
-  counted as one. `lineAt` gives the line around an offset without its
-  `\n` or `\r\n`, and `firstNonBlank` its first byte that isn't a space or
-  tab. They return `InvalidOffset` for an offset inside a code point or
-  past the end.
+- **Movement steps over code points and lines.** `nextBoundary` and
+  `previousBoundary` step over one code point. `lineAt` gives the line
+  around an offset without its LF, and `firstNonBlank` its first byte that
+  isn't a space or tab. They return `InvalidOffset` for an offset inside a
+  code point or past the end.
+- **Line breaks are LF; `\r` is an ordinary character.** Converting line
+  endings is planned for file loading and saving, which don't exist yet. A
+  file whose lines all end in `\r\n` will load with LF and save with `\r\n`
+  again. A file with mixed endings will load as it is, keeping its `\r`
+  characters, so it saves unchanged. Pasted text and agent output will have
+  `\r\n` converted where they enter fie, not in `Document`, because an edit
+  can still join a `\r` to an LF. Converted files' byte offsets differ from
+  the file on disk by one per line.
 
 ## Current highlight ids
 

@@ -295,22 +295,22 @@ test "Selection extends keeping the anchor's character selected" {
 }
 
 test "Selections move by characters across line breaks" {
-    // Bytes: 'a' at 0, 'b' at 1, "\r\n" at 2-3, 'c' at 4, 'd' at 5, EOF at 6.
-    var doc = try Document.init("ab\r\ncd", std.testing.allocator);
+    // Bytes: 'a' at 0, 'b' at 1, LF at 2, 'c' at 3, 'd' at 4, EOF at 5.
+    var doc = try Document.init("ab\ncd", std.testing.allocator);
     defer doc.deinit();
     const on_b: Selection = .{ .anchor = 1, .head = 2 };
 
-    // "\r\n" is one character.
-    try expectMove(&doc, on_b, .{ .right = 1 }, false, .{ .anchor = 2, .head = 4 });
-    try expectMove(&doc, on_b, .{ .right = 2 }, false, .{ .anchor = 4, .head = 5 });
-    try expectMove(&doc, .{ .anchor = 4, .head = 5 }, .{ .left = 2 }, false, on_b);
+    // The LF is one character to step over.
+    try expectMove(&doc, on_b, .{ .right = 1 }, false, .{ .anchor = 2, .head = 3 });
+    try expectMove(&doc, on_b, .{ .right = 2 }, false, .{ .anchor = 3, .head = 4 });
+    try expectMove(&doc, .{ .anchor = 3, .head = 4 }, .{ .left = 2 }, false, on_b);
     // Counts stop at the start, and at the end, where no character is left
     // to cover.
     try expectMove(&doc, on_b, .{ .left = 9 }, false, .{ .anchor = 0, .head = 1 });
-    try expectMove(&doc, on_b, .{ .right = 9 }, false, .point(6));
-    try expectMove(&doc, .point(6), .{ .left = 1 }, false, .{ .anchor = 5, .head = 6 });
-    // Extending from `b` over two characters covers "b\r\nc".
-    try expectMove(&doc, on_b, .{ .right = 2 }, true, .{ .anchor = 1, .head = 5 });
+    try expectMove(&doc, on_b, .{ .right = 9 }, false, .point(5));
+    try expectMove(&doc, .point(5), .{ .left = 1 }, false, .{ .anchor = 4, .head = 5 });
+    // Extending from `b` over two characters covers "b\nc".
+    try expectMove(&doc, on_b, .{ .right = 2 }, true, .{ .anchor = 1, .head = 4 });
 }
 
 test "Selections move within a line" {
@@ -331,9 +331,10 @@ test "Selections move within a line" {
     try expectMove(&doc, on_empty, .line_end, false, on_empty);
     try expectMove(&doc, on_empty, .first_non_blank, false, on_empty);
 
-    // `line_end` stops before "\r\n", and `first_non_blank` skips the tab.
+    // `line_end` lands on the '\r', an ordinary character, and
+    // `first_non_blank` skips the tab.
     const on_c: Selection = .{ .anchor = 7, .head = 8 };
-    try expectMove(&doc, on_c, .line_end, false, .{ .anchor = 8, .head = 9 });
+    try expectMove(&doc, on_c, .line_end, false, .{ .anchor = 9, .head = 10 });
     try expectMove(&doc, on_c, .first_non_blank, false, on_c);
     try expectMove(&doc, on_c, .line_start, false, .{ .anchor = 6, .head = 7 });
 

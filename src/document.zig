@@ -135,42 +135,33 @@ pub const Document = struct {
         return offset;
     }
 
-    /// The boundary after the character at `offset`, or `offset` itself at
-    /// the end of the text. A character is a code point, except that "\r\n"
-    /// counts as one.
+    /// The boundary after the code point at `offset`, or `offset` itself at
+    /// the end of the text.
     pub fn nextBoundary(self: *const Document, offset: ByteOffset) error{InvalidOffset}!ByteOffset {
         if (!self.isBoundary(offset)) return error.InvalidOffset;
-        const length = self.len();
-        if (offset == length) return offset;
-        const byte = self.rope.byteAt(offset);
-        if (byte == '\r' and offset + 1 < length and self.rope.byteAt(offset + 1) == '\n') return offset + 2;
+        if (offset == self.len()) return offset;
         // A boundary below the end starts a code point of valid UTF-8.
-        return offset + (std.unicode.utf8ByteSequenceLength(byte) catch unreachable);
+        return offset + (std.unicode.utf8ByteSequenceLength(self.rope.byteAt(offset)) catch unreachable);
     }
 
-    /// The boundary before the character that ends at `offset`, or 0 at the
-    /// start of the text. Characters are as in `nextBoundary`.
+    /// The boundary before the code point that ends at `offset`, or 0 at the
+    /// start of the text.
     pub fn previousBoundary(self: *const Document, offset: ByteOffset) error{InvalidOffset}!ByteOffset {
         if (!self.isBoundary(offset)) return error.InvalidOffset;
         if (offset == 0) return 0;
-        if (offset >= 2 and self.rope.byteAt(offset - 1) == '\n' and self.rope.byteAt(offset - 2) == '\r') {
-            return offset - 2;
-        }
         var start = offset - 1;
         // UTF-8 continuation bytes have the form 0b10xxxxxx.
         while ((self.rope.byteAt(start) & 0xC0) == 0x80) start -= 1;
         return start;
     }
 
-    /// The line holding `offset`, without its "\n" or "\r\n". An offset in
-    /// the line break lies at or past the returned end.
+    /// The line holding `offset`, without its LF. An offset at the LF lies at
+    /// the returned end.
     pub fn lineAt(self: *const Document, offset: ByteOffset) error{InvalidOffset}!Range {
         const row = (try self.offsetToPoint(offset)).row;
         const start = self.rope.pointToOffset(.{ .row = row, .column = 0 });
         if (row + 1 == self.lineCount()) return .{ .start = start, .end = self.len() };
-        var end = self.rope.pointToOffset(.{ .row = row + 1, .column = 0 }) - 1;
-        if (end > start and self.rope.byteAt(end - 1) == '\r') end -= 1;
-        return .{ .start = start, .end = end };
+        return .{ .start = start, .end = self.rope.pointToOffset(.{ .row = row + 1, .column = 0 }) - 1 };
     }
 
     /// The first byte of the line holding `offset` that isn't a space or a
@@ -337,36 +328,33 @@ test "Document converts offsets and points at code-point boundaries" {
 }
 
 test "Document steps over one character at a time" {
-    // Bytes: 'a' at 0, "é" at 1-2, "😀" at 3-6, "\r\n" at 7-8, 'b' at 9,
-    // and EOF at 10.
+    // Bytes: 'a' at 0, "é" at 1-2, "😀" at 3-6, '\r' at 7, '\n' at 8,
+    // 'b' at 9, and EOF at 10. '\r' is an ordinary character.
     var doc = try Document.init("aé😀\r\nb", std.testing.allocator);
     defer doc.deinit();
 
-    const boundaries = [_]ByteOffset{ 0, 1, 3, 7, 9, 10 };
+    const boundaries = [_]ByteOffset{ 0, 1, 3, 7, 8, 9, 10 };
     for (boundaries[0 .. boundaries.len - 1], boundaries[1..]) |before, after| {
         try std.testing.expectEqual(after, try doc.nextBoundary(before));
         try std.testing.expectEqual(before, try doc.previousBoundary(after));
     }
     try std.testing.expectEqual(@as(ByteOffset, 10), try doc.nextBoundary(10));
     try std.testing.expectEqual(@as(ByteOffset, 0), try doc.previousBoundary(0));
-    // Between "\r" and "\n" each is its own character.
-    try std.testing.expectEqual(@as(ByteOffset, 9), try doc.nextBoundary(8));
-    try std.testing.expectEqual(@as(ByteOffset, 7), try doc.previousBoundary(8));
 
     try std.testing.expectError(error.InvalidOffset, doc.nextBoundary(2));
     try std.testing.expectError(error.InvalidOffset, doc.previousBoundary(11));
 }
 
 test "Document finds the line around an offset" {
-    // Rows: "ab" at 0-1 with LF at 2, an empty row with LF at 3, "cd" at
-    // 4-5 with "\r\n" at 6-7, and "  " at 8-9 without a line break.
+    // Rows: "ab" at 0-1 with LF at 2, an empty row with LF at 3, "cd\r" at
+    // 4-6 with LF at 7, and "  " at 8-9 without a line break.
     var doc = try Document.init("ab\n\ncd\r\n  ", std.testing.allocator);
     defer doc.deinit();
 
     try std.testing.expectEqual(Range{ .start = 0, .end = 2 }, try doc.lineAt(0));
     try std.testing.expectEqual(Range{ .start = 0, .end = 2 }, try doc.lineAt(2));
     try std.testing.expectEqual(Range{ .start = 3, .end = 3 }, try doc.lineAt(3));
-    try std.testing.expectEqual(Range{ .start = 4, .end = 6 }, try doc.lineAt(7));
+    try std.testing.expectEqual(Range{ .start = 4, .end = 7 }, try doc.lineAt(7));
     try std.testing.expectEqual(Range{ .start = 8, .end = 10 }, try doc.lineAt(10));
     try std.testing.expectError(error.InvalidOffset, doc.lineAt(11));
 
