@@ -8,7 +8,8 @@ UTF-8. `Rope` and `Document` convert byte offsets to and from row/column
 points, which Tree-sitter edits need. `Syntax` parses a document with
 Tree-sitter and turns highlight query captures into non-overlapping
 highlight spans. `Selections` hold a user's or agent's selections over a
-document and follow its edits.
+document and follow its edits. Commands edit a document at every selection
+and report the changes for everything else to follow.
 
 ## Current rope behavior
 
@@ -108,11 +109,11 @@ The tests use the vendored Zig grammar and its highlight query.
   Lua: a repeat tries the longest run first, and an unanchored pattern
   matches anywhere. Anything else fails with `UnsupportedPattern`.
 - **`Syntax` follows edits.** `init` parses the whole document and records
-  its version. After each document edit, and before the next, `edit` takes
-  that edit's `Change`, updates the tree to match, and reparses, reusing the
-  parts the edit didn't touch. A change that isn't the document's next
-  version is a caller bug, and `highlights` asserts the tree is at the
-  document's version.
+  its version. After each command, and before the next, `edit` takes the
+  command's changes in the order they were made, updates the tree for each,
+  and reparses once, reusing the parts the edits didn't touch. Changes that
+  don't lead from the tree's version to the document's are a caller bug,
+  and `highlights` asserts the tree is at the document's version.
 - **Tree-sitter reads the rope in place.** Every chunk it gets holds whole
   code points: a code point that leaves split is copied whole, because
   Tree-sitter lexes a cut-off code point as invalid bytes.
@@ -141,12 +142,14 @@ The implementation and tests live together in
   `head`.
 - **Selections live outside `Document`.** Each user or agent keeps its own,
   and every `Change` must be mapped through all of them.
-- **Selections follow edits they didn't make.** `map` leaves offsets before
-  the edit alone and shifts the ones after it. An offset in deleted text
-  moves to the deletion's start. An empty selection stays before text
+- **Selections follow edits they didn't make.** `map` takes one command's
+  changes and maps every offset through each in order. It leaves offsets
+  before an edit alone and shifts the ones after it. An offset in deleted
+  text moves to the deletion's start. An empty selection stays before text
   inserted at it, and a non-empty one never grows from text inserted at its
-  edges, so a block cursor stays on its character. Direction is kept. The
-  command that made an edit places its own selection itself.
+  edges, so a block cursor stays on its character. Direction is kept.
+  Widening and merging run once, after the last change. The command that
+  made the edits places its own selections itself.
 - **`Selections` is a sorted set with a primary.** It holds at least one
   selection, sorted by start. Selections that overlap merge, and so do
   selections that touch when one is empty; non-empty selections that touch
@@ -167,3 +170,31 @@ The implementation and tests live together in
   alone. Without extending, the result is a cursor on the target. Extending
   keeps the anchor's character selected: when the head crosses the anchor,
   the anchor moves to the other side of its character.
+
+## Current editing behavior
+
+The implementation and tests live together in
+[src/command.zig](src/command.zig).
+
+- **A command edits at every selection, back to front.** An edit only
+  shifts text after it, so each edit uses its selection's offsets as they
+  were. A command appends one `Change` per edit to the caller's list, in
+  the order made, and places its own selections. The caller passes the list
+  to everything else that follows the document: other `Selections` through
+  `map`, and `Syntax` through `edit`, which reparses once per command.
+- **`delete` removes every selection's text.** Each selection becomes a
+  cursor on the character after its text. An empty selection at the end of
+  the text deletes nothing.
+- **`insert` types before every selection.** Each selection stays on its
+  own text, after what was typed, so the next keystroke lands after this
+  one; an empty selection at the end of the text stays at the end. Text
+  that isn't valid UTF-8 fails with `InvalidUtf8` before any edit, and
+  empty text changes nothing.
+- **`deleteBackward` removes the character before every selection.** Each
+  selection stays on its own text, and one at the start of the text
+  deletes nothing. Neighbouring cursors can delete each other's
+  characters; they then merge.
+- **A failed command keeps the edits it made.** When an edit fails, from
+  allocation or version overflow, the edits before it stay, the list holds
+  exactly those, the command's selections are placed for them, and the
+  error is returned. Taking them back needs undo, which doesn't exist yet.

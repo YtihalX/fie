@@ -3,6 +3,7 @@ pub const document = @import("document.zig");
 pub const highlight = @import("highlight.zig");
 pub const syntax = @import("syntax.zig");
 pub const selection = @import("selection.zig");
+pub const command = @import("command.zig");
 const std = @import("std");
 
 test {
@@ -11,4 +12,5 @@ test {
     _ = highlight;
     _ = syntax;
     _ = selection;
+    _ = command;
 }

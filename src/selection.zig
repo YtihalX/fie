@@ -151,8 +151,9 @@ fn mapOffset(offset: ByteOffset, change: Change, bias: Bias) ByteOffset {
 /// overlapping. Each is at least one character wide, except an empty
 /// selection at the end of the text. Selections that overlap merge, and so do
 /// selections that touch when one of them is empty; two non-empty selections
-/// that touch stay apart. Change it through `add`, `map` and `move`, which
-/// widen empty selections before merging, so this holds.
+/// that touch stay apart. `add`, `map` and `move` widen empty selections
+/// before merging, so this holds; a command that places its own selections
+/// writes `items` directly and keeps it itself.
 pub const Selections = struct {
     items: std.ArrayList(Selection),
     /// The index of the selection a view follows.
@@ -182,12 +183,19 @@ pub const Selections = struct {
         self.normalize();
     }
 
-    /// Map every selection through `change`, an edit none of them made, and
-    /// merge the ones it brings together. `doc` must be the edited document.
-    pub fn map(self: *Selections, doc: *const Document, change: Change) void {
-        std.debug.assert(doc.version == change.version);
+    /// Map every selection through `changes`, edits none of them made, in
+    /// the order they were made, then widen and merge once. `doc` must be
+    /// the edited document; no changes leave the selections as they are.
+    pub fn map(self: *Selections, doc: *const Document, changes: []const Change) void {
+        if (changes.len == 0) return;
+        for (changes[0 .. changes.len - 1], changes[1..]) |a, b| std.debug.assert(b.version == a.version + 1);
+        std.debug.assert(doc.version == changes[changes.len - 1].version);
         // Mapping keeps starts in order, and widening doesn't move them.
-        for (self.items.items) |*selection| selection.* = selection.map(change).minWidth1(doc);
+        for (self.items.items) |*selection| {
+            var mapped = selection.*;
+            for (changes) |change| mapped = mapped.map(change);
+            selection.* = mapped.minWidth1(doc);
+        }
         self.normalize();
     }
 
@@ -377,11 +385,11 @@ test "Selections keep every selection a character wide" {
 
     // The deletion collapses the cursor onto the selection's end. It widens
     // over the next character before merging, so it stays a cursor.
-    set.map(&doc, (try doc.delete(.{ .start = 3, .end = 6 })).?);
+    set.map(&doc, &.{(try doc.delete(.{ .start = 3, .end = 6 })).?});
     try expectSelections(set, &.{ .{ .anchor = 0, .head = 3 }, .{ .anchor = 3, .head = 4 } }, 1);
 
     // Deleting all the text leaves one empty selection at its end.
-    set.map(&doc, (try doc.delete(.{ .start = 0, .end = doc.len() })).?);
+    set.map(&doc, &.{(try doc.delete(.{ .start = 0, .end = doc.len() })).?});
     try expectSelections(set, &.{.point(0)}, 0);
 }
 
@@ -394,7 +402,7 @@ test "Selections merge what an edit brings together" {
     var cursors = try Selections.init(gpa, &doc, .point(2));
     defer cursors.deinit(gpa);
     try cursors.add(gpa, &doc, .point(5));
-    cursors.map(&doc, (try doc.delete(.{ .start = 1, .end = 6 })).?);
+    cursors.map(&doc, &.{(try doc.delete(.{ .start = 1, .end = 6 })).?});
     try expectSelections(cursors, &.{.{ .anchor = 1, .head = 2 }}, 0);
 
     // Text inserted between selections, or where two non-empty selections
@@ -403,7 +411,7 @@ test "Selections merge what an edit brings together" {
     defer touching.deinit(gpa);
     try touching.add(gpa, &doc, .{ .anchor = 3, .head = 5 });
     try expectSelections(touching, &.{ .{ .anchor = 1, .head = 3 }, .{ .anchor = 3, .head = 5 } }, 1);
-    touching.map(&doc, (try doc.insert(3, "xy")).?);
+    touching.map(&doc, &.{(try doc.insert(3, "xy")).?});
     try expectSelections(touching, &.{ .{ .anchor = 1, .head = 3 }, .{ .anchor = 5, .head = 7 } }, 1);
 
     // A deletion collapses a cursor onto the start of a backward selection.
@@ -416,7 +424,7 @@ test "Selections merge what an edit brings together" {
     try set.add(gpa, &other, .{ .anchor = 9, .head = 6 });
     try set.add(gpa, &other, .point(12));
     try expectSelections(set, &.{ .{ .anchor = 5, .head = 6 }, .{ .anchor = 9, .head = 6 }, .{ .anchor = 12, .head = 13 } }, 2);
-    set.map(&other, (try other.delete(.{ .start = 3, .end = 6 })).?);
+    set.map(&other, &.{(try other.delete(.{ .start = 3, .end = 6 })).?});
     try expectSelections(set, &.{ .{ .anchor = 3, .head = 6 }, .{ .anchor = 9, .head = 10 } }, 1);
 }
 

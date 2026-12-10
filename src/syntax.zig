@@ -111,18 +111,33 @@ pub const Syntax = struct {
         };
     }
 
-    /// Apply `change`, the edit that took `doc` from `self.version` to
-    /// `change.version`, then reparse, reusing the parts of the tree the edit
-    /// didn't touch. Call it after every document edit, before the next one.
-    /// Fails with `error.DocumentTooLarge` when the edit grew `doc` past
+    /// Apply `changes`, the edits that took `doc` from `self.version` to
+    /// `doc.version` in the order they were made, then reparse once, reusing
+    /// the parts of the tree the edits didn't touch. Call it after every
+    /// command, before the next one; no changes leave the tree as it is.
+    /// Fails with `error.DocumentTooLarge` when an edit grew `doc` past
     /// 4 GiB; the tree then still describes the old version, and the
     /// `Syntax` can only be deinitialized.
-    pub fn edit(self: *Syntax, doc: *const Document, change: Change) error{DocumentTooLarge}!void {
-        std.debug.assert(change.version == self.version + 1 and doc.version == change.version);
-        if (doc.len() > std.math.maxInt(u32)) return error.DocumentTooLarge;
-        // The old length fit in u32, so `old_end` does too, and rows and
+    pub fn edit(self: *Syntax, doc: *const Document, changes: []const Change) error{DocumentTooLarge}!void {
+        if (changes.len == 0) return;
+        std.debug.assert(changes[0].version == self.version + 1);
+        for (changes[0 .. changes.len - 1], changes[1..]) |a, b| std.debug.assert(b.version == a.version + 1);
+        std.debug.assert(doc.version == changes[changes.len - 1].version);
+
+        // Every length the document passed through must fit Tree-sitter's
+        // u32 offsets. Walk back from the current length; the length before
+        // the first change already fit.
+        var length = doc.len();
+        var index = changes.len;
+        while (index > 0) {
+            if (length > std.math.maxInt(u32)) return error.DocumentTooLarge;
+            index -= 1;
+            length = length - changes[index].new_end + changes[index].old_end;
+        }
+
+        // Each change's offsets fit in the lengths around it, and rows and
         // columns are never larger than byte offsets.
-        self.tree.edit(.{
+        for (changes) |change| self.tree.edit(.{
             .start_byte = @intCast(change.start),
             .old_end_byte = @intCast(change.old_end),
             .new_end_byte = @intCast(change.new_end),
@@ -133,7 +148,7 @@ pub const Syntax = struct {
         const tree = parseDocument(self.parser, doc, self.tree);
         self.tree.destroy();
         self.tree = tree;
-        self.version = change.version;
+        self.version = doc.version;
     }
 
     pub fn deinit(self: *Syntax, gpa: Allocator) void {
@@ -630,7 +645,7 @@ test "Syntax.edit matches a fresh parse" {
             try doc.delete(.{ .start = at, .end = at + step.delete })
         else
             try doc.insert(at, step.insert);
-        try syntax.edit(&doc, change.?);
+        try syntax.edit(&doc, &.{change.?});
 
         try expectMatchesFreshParse(&grammar, &syntax, &doc);
     }
@@ -654,17 +669,46 @@ test "Syntax.edit matches a fresh parse while code is malformed" {
     // keystrokes.
     var end: usize = "const x = 123;".len;
     while (end > "const x =".len) : (end -= 1) {
-        try syntax.edit(&doc, (try doc.delete(.{ .start = end - 1, .end = end })).?);
+        try syntax.edit(&doc, &.{(try doc.delete(.{ .start = end - 1, .end = end })).?});
         try expectMatchesFreshParse(&grammar, &syntax, &doc);
     }
     for (" \"hello\";", "const x =".len..) |byte, at| {
-        try syntax.edit(&doc, (try doc.insert(at, &.{byte})).?);
+        try syntax.edit(&doc, &.{(try doc.insert(at, &.{byte})).?});
         try expectMatchesFreshParse(&grammar, &syntax, &doc);
     }
 
     const text = try doc.slice(.{ .start = 0, .end = doc.len() }, gpa);
     defer gpa.free(text);
     try std.testing.expectEqualStrings("const x = \"hello\";\nfn f() void {}\n", text);
+}
+
+test "Syntax.edit applies one command's changes with one reparse" {
+    const gpa = std.testing.allocator;
+    var grammar = try Grammar.init(gpa, tree_sitter_zig(), zig_highlights);
+    defer grammar.deinit(gpa);
+    var doc = try Document.init("const ab = 1;\nfn f() void {\n    _ = ab;\n}\n", gpa);
+    defer doc.deinit();
+    var syntax = try Syntax.init(&grammar, &doc);
+    defer syntax.deinit(gpa);
+
+    // As a command would, edit back to front: rename both `ab`s to `AB`, with
+    // a declaration inserted between them, which moves the already renamed
+    // second `AB` a row down.
+    var changes: [5]Change = undefined;
+    changes[0] = (try doc.delete(.{ .start = 36, .end = 38 })).?;
+    changes[1] = (try doc.insert(36, "AB")).?;
+    changes[2] = (try doc.insert(14, "const c = 2;\n")).?;
+    changes[3] = (try doc.delete(.{ .start = 6, .end = 8 })).?;
+    changes[4] = (try doc.insert(6, "AB")).?;
+    try syntax.edit(&doc, &changes);
+
+    const text = try doc.slice(.{ .start = 0, .end = doc.len() }, gpa);
+    defer gpa.free(text);
+    try std.testing.expectEqualStrings("const AB = 1;\nconst c = 2;\nfn f() void {\n    _ = AB;\n}\n", text);
+    try expectMatchesFreshParse(&grammar, &syntax, &doc);
+    const rendered = try render(&syntax, &doc, null);
+    defer gpa.free(rendered);
+    try expectSpans(rendered, "AB=constant");
 }
 
 test "Syntax ignores captures that name no highlight id" {
