@@ -62,6 +62,12 @@ The implementation and tests live together in
   `InvalidOffset` for an offset past the end or inside a code point.
   `pointToOffset` returns `InvalidPoint` for a missing row, a column past
   the row's LF or the end of the text, or a column inside a code point.
+- **Movement steps over characters and lines.** `nextBoundary` and
+  `previousBoundary` step over one character: a code point, with `\r\n`
+  counted as one. `lineAt` gives the line around an offset without its
+  `\n` or `\r\n`, and `firstNonBlank` its first byte that isn't a space or
+  tab. They return `InvalidOffset` for an offset inside a code point or
+  past the end.
 
 ## Current highlight ids
 
@@ -119,22 +125,38 @@ The tests use the vendored Zig grammar and its highlight query.
 The implementation and tests live together in
 [src/selection.zig](src/selection.zig).
 
-- **A cursor sits between bytes.** A `Selection` has an `anchor` where it
-  started and a `head` that moves, both byte offsets at code-point
-  boundaries. An empty selection is a cursor, and `range` gives the
-  half-open selected bytes whichever way the selection points.
+- **Positions sit between bytes, and the cursor is a block.** A
+  `Selection` has an `anchor` where it started and a `head` that moves,
+  both byte offsets at code-point boundaries, and `range` gives the
+  half-open selected bytes whichever way it points. A cursor is a selection
+  one character wide. `cursor` gives the character the block covers: the
+  one before `head` when the selection points forward, else the one at
+  `head`.
 - **Selections live outside `Document`.** Each user or agent keeps its own,
   and every `Change` must be mapped through all of them.
 - **Selections follow edits they didn't make.** `map` leaves offsets before
   the edit alone and shifts the ones after it. An offset in deleted text
-  moves to the deletion's start. A cursor stays before text inserted at it,
-  and a non-empty selection never grows from text inserted at its edges.
-  Direction is kept. The command that made an edit places its own selection
-  itself.
+  moves to the deletion's start. An empty selection stays before text
+  inserted at it, and a non-empty one never grows from text inserted at its
+  edges, so a block cursor stays on its character. Direction is kept. The
+  command that made an edit places its own selection itself.
 - **`Selections` is a sorted set with a primary.** It holds at least one
   selection, sorted by start. Selections that overlap merge, and so do
   selections that touch when one is empty; non-empty selections that touch
-  stay apart. A merged selection takes the primary's direction when the
-  primary is non-empty and part of it, and otherwise the direction of its
-  last non-empty part. `add` makes the new selection the primary, and the
-  primary stays on whatever it merges into.
+  stay apart. As in Helix, a merged selection points backward only when
+  every selection merged into it does; otherwise it points forward. `add`
+  makes the new selection the primary, and the primary stays on whatever
+  it merges into.
+- **Every selection is at least one character wide.** The exception is an
+  empty selection at the end of the text, where no character follows; an
+  empty document has only that. `init`, `add`, `map` and `move` widen an
+  empty selection over the next character before merging, so a cursor that
+  an edit collapses onto another selection's edge stays a separate cursor.
+- **Motions move the block cursor.** `left` and `right` step a count of
+  characters across line breaks and stop at the start and end of the text.
+  `line_start` goes to the line's first byte, `line_end` to its last
+  character or, on an empty line, its line break, and `first_non_blank` to
+  its first byte that isn't a space or tab, leaving a blank line's selection
+  alone. Without extending, the result is a cursor on the target. Extending
+  keeps the anchor's character selected: when the head crosses the anchor,
+  the anchor moves to the other side of its character.
