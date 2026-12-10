@@ -4,6 +4,7 @@ pub const highlight = @import("highlight.zig");
 pub const syntax = @import("syntax.zig");
 pub const selection = @import("selection.zig");
 pub const command = @import("command.zig");
+pub const buffer = @import("buffer.zig");
 const std = @import("std");
 
 test {
@@ -13,4 +14,5 @@ test {
     _ = syntax;
     _ = selection;
     _ = command;
+    _ = buffer;
 }

@@ -9,7 +9,8 @@ points, which Tree-sitter edits need. `Syntax` parses a document with
 Tree-sitter and turns highlight query captures into non-overlapping
 highlight spans. `Selections` hold a user's or agent's selections over a
 document and follow its edits. Commands edit a document at every selection
-and report the changes for everything else to follow.
+and report the changes. A `Buffer` owns a document, its syntax tree and its
+selection sets, and passes every command's changes to all of them.
 
 ## Current rope behavior
 
@@ -178,9 +179,9 @@ The implementation and tests live together in
 
 - **A command edits at every selection, back to front.** An edit only
   shifts text after it, so each edit uses its selection's offsets as they
-  were. A command appends one `Change` per edit to the caller's list, in
-  the order made, and places its own selections. The caller passes the list
-  to everything else that follows the document: other `Selections` through
+  were. A command appends one `Change` per edit to a list, in the order
+  made, and places its own selections. `Buffer` passes the list to
+  everything else that follows the document: other `Selections` through
   `map`, and `Syntax` through `edit`, which reparses once per command.
 - **`delete` removes every selection's text.** Each selection becomes a
   cursor on the character after its text. An empty selection at the end of
@@ -198,3 +199,26 @@ The implementation and tests live together in
   allocation or version overflow, the edits before it stay, the list holds
   exactly those, the command's selections are placed for them, and the
   error is returned. Taking them back needs undo, which doesn't exist yet.
+
+## Current buffer behavior
+
+The implementation and tests live together in
+[src/buffer.zig](src/buffer.zig).
+
+- **A `Buffer` owns a document and everything that follows its edits.**
+  That is its `Syntax`, when it has a language, and one selection set per
+  view or agent, which holds only the set's id. Ids are never reused, and
+  an unknown id is a caller bug. The `Grammar` is shared by every buffer in
+  its language and must outlive them.
+- **Text is edited only through `run`.** `run` takes a `Command` and the id
+  of the selection set it acts at. After the command, also one that failed
+  partway, it maps every other selection set through the command's changes
+  and updates the syntax tree, then returns the command's result. A `move`
+  changes no text, so only its own set changes; so does `addSelection`.
+- **A buffer with a language stays under 4 GiB.** `insert` fails with
+  `DocumentTooLarge` before editing when the text typed at every selection
+  would grow the document past Tree-sitter's 32-bit offsets, so the tree
+  never falls behind the document. A buffer without a language has no such
+  limit, and no highlights.
+- **One allocator.** A `Buffer` keeps the allocator it was given and uses
+  it for the document, the selection sets and its list of changes.
