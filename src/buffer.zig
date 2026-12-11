@@ -201,10 +201,9 @@ pub const Buffer = struct {
         const set = self.selection_sets.getPtr(id).?;
         const own = &set.selections;
         // Keep a document with a syntax tree within Tree-sitter's 32-bit
-        // offsets, so the tree can always follow it. Each selection adds at
-        // most the text.
+        // offsets, so the tree can always follow it.
         if (self.syntax != null) {
-            const growth = std.math.mul(usize, text_transform.text.len, own.items.items.len) catch return error.DocumentTooLarge;
+            const growth = text_transform.growthBound(own.items.items.len) orelse return error.DocumentTooLarge;
             const length = std.math.add(usize, self.document.len(), growth) catch return error.DocumentTooLarge;
             if (length > std.math.maxInt(u32)) return error.DocumentTooLarge;
         }
@@ -752,7 +751,7 @@ test "Buffer replaces selections' text as one undo step" {
     const id = try buffer.addSelectionSet(.{ .anchor = 0, .head = 3 });
     try buffer.addSelection(id, .{ .anchor = 7, .head = 4 });
 
-    try buffer.edit(id, .{ .address = .selection, .text = "1" });
+    try buffer.edit(id, .{ .address = .selection, .text = .{ .one = "1" } });
     try expectText(&buffer.document, "1 1");
     try expectSelections(buffer.selectionSet(id), &.{ .{ .anchor = 0, .head = 1 }, .{ .anchor = 3, .head = 2 } });
 
@@ -775,7 +774,7 @@ test "Buffer keeps other cursors where replaced text was" {
     const other = try buffer.addSelectionSet(.{ .anchor = 2, .head = 3 });
     try buffer.addSelection(other, .point(4));
 
-    try buffer.edit(each, .{ .address = .selection, .text = "X" });
+    try buffer.edit(each, .{ .address = .selection, .text = .{ .one = "X" } });
     try expectText(&buffer.document, "XXXX");
     try expectSelections(buffer.selectionSet(other), &.{ .{ .anchor = 2, .head = 3 }, .point(4) });
     try buffer.undo();

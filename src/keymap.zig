@@ -91,10 +91,15 @@ fn motions(comptime extend: bool) []const Binding {
     };
 }
 
+const yank: Action = .{ .registers = .yank };
+
 /// Bindings normal and select mode share.
 const shared: []const Binding = &.{
     // Entering insert first opens the undo step the deletion then joins.
-    bind(.char('c'), &.{ enter(.insert), edit(.delete) }),
+    // `c` yanks what it deletes, as `d` does; `Alt-c` and `Alt-d` don't.
+    bind(.char('c'), &.{ yank, enter(.insert), edit(.delete) }),
+    bind(.altChar('c'), &.{ enter(.insert), edit(.delete) }),
+    bind(.char('"'), &.{.{ .view = .await_register }}),
     bind(.char('i'), &.{enter(.insert)}),
     bind(.char('u'), &.{.{ .buffer = .undo }}),
     bind(.char('U'), &.{.{ .buffer = .redo }}),
@@ -108,11 +113,23 @@ const shared: []const Binding = &.{
 /// table doesn't bind are typed.
 pub const default: Keymap = .{
     .normal = motions(false) ++ shared ++ &[_]Binding{
-        bind(.char('d'), &.{edit(.delete)}),
+        bind(.char('d'), &.{ yank, edit(.delete) }),
+        bind(.altChar('d'), &.{edit(.delete)}),
+        bind(.char('y'), &.{yank}),
+        bind(.char('p'), &.{.{ .registers = .{ .paste = .after } }}),
+        bind(.char('P'), &.{.{ .registers = .{ .paste = .before } }}),
+        bind(.char('R'), &.{.{ .registers = .replace }}),
         bind(.char('v'), &.{enter(.select)}),
     },
+    // As in Helix, yanking, deleting, pasting and replacing leave select
+    // mode.
     .select = motions(true) ++ shared ++ &[_]Binding{
-        bind(.char('d'), &.{ edit(.delete), enter(.normal) }),
+        bind(.char('d'), &.{ yank, edit(.delete), enter(.normal) }),
+        bind(.altChar('d'), &.{ edit(.delete), enter(.normal) }),
+        bind(.char('y'), &.{ yank, enter(.normal) }),
+        bind(.char('p'), &.{ .{ .registers = .{ .paste = .after } }, enter(.normal) }),
+        bind(.char('P'), &.{ .{ .registers = .{ .paste = .before } }, enter(.normal) }),
+        bind(.char('R'), &.{ .{ .registers = .replace }, enter(.normal) }),
         bind(.char('v'), &.{enter(.normal)}),
         bind(escape, &.{enter(.normal)}),
     },

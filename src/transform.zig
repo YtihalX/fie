@@ -51,11 +51,52 @@ pub const SelectionTransform = union(enum) {
     }
 };
 
-/// At every selection, replaces the text `address` gives with `text`.
+/// At every selection, replaces the text `address` gives with that
+/// selection's text from `text`, then places the selections by `placement`.
 pub const TextTransform = struct {
     address: Address,
-    /// Valid UTF-8; empty deletes.
-    text: []const u8,
+    text: Text,
+    placement: Placement = .keep,
+
+    /// The text each selection's address gets: valid UTF-8, where empty
+    /// deletes.
+    pub const Text = union(enum) {
+        /// The same text at every selection.
+        one: []const u8,
+        /// Selection i, in order, gets value i; selections past the last
+        /// value get the last. Holds at least one value.
+        each: []const []const u8,
+
+        fn at(self: Text, index: usize) []const u8 {
+            return switch (self) {
+                .one => |text| text,
+                .each => |values| values[@min(index, values.len - 1)],
+            };
+        }
+
+        fn validate(self: Text) error{ EmptyText, InvalidUtf8 }!void {
+            switch (self) {
+                .one => |text| if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8,
+                .each => |values| {
+                    if (values.len == 0) return error.EmptyText;
+                    for (values) |value| {
+                        if (!std.unicode.utf8ValidateSlice(value)) return error.InvalidUtf8;
+                    }
+                },
+            }
+        }
+
+        fn longest(self: Text) usize {
+            return switch (self) {
+                .one => |text| text.len,
+                .each => |values| longest: {
+                    var max: usize = 0;
+                    for (values) |value| max = @max(max, value.len);
+                    break :longest max;
+                },
+            };
+        }
+    };
 
     /// The text a selection addresses.
     pub const Address = enum {
@@ -66,90 +107,257 @@ pub const TextTransform = struct {
         /// The character before the selection's start; empty at the start
         /// of the text.
         character_before,
+        /// The empty range at the selection's end.
+        end,
+        /// The empty range at the start of the selection's first line.
+        line_start,
+        /// The empty range at the start of the line after the selection's
+        /// last line. After a last line without a line break, that is the
+        /// end of the text, and the first selection there gets a line break
+        /// before its text, so what follows starts a line.
+        next_line,
 
-        fn of(self: Address, doc: *const Document, sel: Selection) Range {
-            const start = sel.range().start;
-            return switch (self) {
-                .selection => sel.range(),
-                .start => .{ .start = start, .end = start },
-                // Selections hold code-point boundaries.
-                .character_before => .{ .start = doc.previousBoundary(start) catch unreachable, .end = start },
+        /// The range for `sel` in `doc`, whose text before `limit` is as it
+        /// was when `sel` was valid; `apply` passes the start of the range
+        /// it edited last. The range ends at or before `limit`.
+        fn of(self: Address, doc: *const Document, sel: Selection, limit: ByteOffset) Range {
+            const range = sel.range();
+            // Selections hold code-point boundaries.
+            const at: ByteOffset = switch (self) {
+                .selection => return range,
+                .start => range.start,
+                .character_before => return .{ .start = doc.previousBoundary(range.start) catch unreachable, .end = range.start },
+                .end => range.end,
+                // Past `limit`, a selection later on its line edited at the
+                // line's start, which is then `limit`.
+                .line_start => (doc.lineAt(@min(range.start, limit)) catch unreachable).start,
+                // The line break may lie past `limit`, in edited text; the
+                // range is then a selection later on the line's, `limit`.
+                .next_line => @min(nextLineStart(doc, lastOf(doc, sel)), limit),
             };
+            return .{ .start = at, .end = at };
         }
     };
 
+    /// Where each selection goes once the edits are made.
+    pub const Placement = enum {
+        /// Each selection keeps its own text: offsets at or after the end
+        /// of its replaced text shift, other offsets at or before its start
+        /// stay, and offsets inside it move to the end of the new text, so
+        /// text that replaced part of a selection is in it. Other
+        /// selections' edits move it as `Selection.map` does.
+        keep,
+        /// Each selection becomes its new text, pointing the way it
+        /// pointed. Other selections' edits lie at or before that text and
+        /// shift it.
+        select_inserted,
+    };
+
     /// Delete every selection's text.
-    pub const delete: TextTransform = .{ .address = .selection, .text = "" };
+    pub const delete: TextTransform = .{ .address = .selection, .text = .{ .one = "" } };
     /// Delete the character before every selection, as backspace does.
-    pub const delete_backward: TextTransform = .{ .address = .character_before, .text = "" };
+    pub const delete_backward: TextTransform = .{ .address = .character_before, .text = .{ .one = "" } };
 
     /// Type `text` before every selection.
     pub fn insert(text: []const u8) TextTransform {
-        return .{ .address = .start, .text = text };
+        return .{ .address = .start, .text = .{ .one = text } };
+    }
+
+    /// The most bytes applying to `count` selections can add, or null when
+    /// that overflows.
+    pub fn growthBound(self: TextTransform, count: usize) ?usize {
+        // `next_line` may add a line break.
+        const each = std.math.add(usize, self.text.longest(), @intFromBool(self.address == .next_line)) catch return null;
+        return std.math.mul(usize, each, count) catch null;
     }
 
     /// Edit at every selection in `selections`, from the last to the first,
     /// through `tx`. An edit only shifts text after it, so each address can
     /// use its selection's offsets as they were; the addresses must not
-    /// overlap. Then every selection keeps its own text: offsets after its
-    /// replaced text shift, offsets at or before its start stay, and
-    /// offsets inside it move to the end of the new text, so text that
-    /// replaced part of a selection is in it. Other selections' edits move
-    /// it as `Selection.map` does, and selections widen and merge as
-    /// `Selections` requires. If an edit fails, the edits before it stay:
-    /// `tx` lists them, every selection is placed for them, and the error
-    /// is returned.
+    /// overlap. Then every selection is placed by `placement`, and
+    /// selections widen and merge as `Selections` requires. If an edit
+    /// fails, the edits before it stay: `tx` lists them, every selection is
+    /// placed for them, and the error is returned.
     pub fn apply(self: TextTransform, gpa: Allocator, doc: *Document, selections: *Selections, tx: *Transaction) !void {
-        if (!std.unicode.utf8ValidateSlice(self.text)) return error.InvalidUtf8;
+        try self.text.validate();
         const items = selections.items.items;
         const first = tx.changes.items.len;
+        const line_break: LineBreak = .of(doc, self.address);
 
         // Selections from `next` on are placed, less `shift`, the wrapping
         // sum of the length differences of the edits so far. The edits made
         // after a selection's own lie before it and only shift it, so adding
-        // the final sum places it. The selections before `next` are as they
+        // the final sum places it. Selections whose addresses are one empty
+        // range, as `next_line` gives selections on one line, are the
+        // exception: inserts made later there go before their text, but
+        // need not move them. They stay as placed while the run lasts and
+        // are settled when it ends. The selections before `next` are as they
         // were: every edit so far lies at or after their addresses, which
         // therefore still hold. Time is linear in selections and edits.
         var next = items.len;
         var shift: usize = 0;
+        var run: ?Run = null;
         defer {
+            if (run) |r| self.settle(r, items, next, shift);
             for (items[next..]) |*sel| sel.* = .{ .anchor = sel.anchor +% shift, .head = sel.head +% shift };
             // A selection the edits didn't reach follows them all, as
             // anyone else's selection would.
             selection.mapSorted(items[0..next], tx.changes.items[first..]);
+            // Selections can change order: new text placed at a line's
+            // start comes before a selection on that line the edits didn't
+            // reach, and a selection whose text a neighbour deleted can end
+            // before that neighbour's new text. Sorting takes linear time
+            // when they didn't.
+            selections.sortByStart();
             selections.widenAndMerge(doc);
         }
         var limit: ByteOffset = std.math.maxInt(ByteOffset);
         while (next > 0) {
-            const own = items[next - 1];
-            const range = self.address.of(doc, own);
+            const index = next - 1;
+            const own = items[index];
+            const range = self.address.of(doc, own, limit);
             std.debug.assert(range.end <= limit);
             limit = range.start;
+            if (run) |r| if (range.start != r.at or range.end != r.at) {
+                self.settle(r, items, next, shift);
+                run = null;
+            };
+
+            const text = self.text.at(index);
+            const broken = line_break.before(doc, items, index, range);
+            var joined: ?[]u8 = null;
+            defer if (joined) |bytes| gpa.free(bytes);
+            const inserted = if (broken) inserted: {
+                const bytes = try gpa.alloc(u8, text.len + 1);
+                bytes[0] = '\n';
+                @memcpy(bytes[1..], text);
+                joined = bytes;
+                break :inserted bytes;
+            } else text;
 
             const made = tx.changes.items.len;
-            tx.replace(gpa, doc, range, self.text) catch |err| switch (err) {
+            tx.replace(gpa, doc, range, inserted) catch |err| switch (err) {
                 error.InvalidUtf8, error.InvalidRange => unreachable,
                 else => |e| return e,
             };
-            // Of the edits made before, the ones that start in the
-            // selection move it; they are the last ones made.
-            var placed = own;
-            var earlier = made;
-            while (earlier > first and tx.changes.items[earlier - 1].start < own.range().end) earlier -= 1;
-            for (tx.changes.items[earlier..made]) |change| placed = placed.map(change);
-            if (tx.changes.items.len > made) placed = .{
-                .anchor = keep(placed.anchor, range, self.text.len),
-                .head = keep(placed.head, range, self.text.len),
+            const placed = switch (self.placement) {
+                .keep => placed: {
+                    // Of the edits made before, the ones that start in the
+                    // selection move it; they are the last ones made.
+                    var placed = own;
+                    var earlier = made;
+                    while (earlier > first and tx.changes.items[earlier - 1].start < own.range().end) earlier -= 1;
+                    for (tx.changes.items[earlier..made]) |change| placed = placed.map(change);
+                    if (tx.changes.items.len > made) placed = .{
+                        .anchor = keep(placed.anchor, range, inserted.len),
+                        .head = keep(placed.head, range, inserted.len),
+                    };
+                    // Outside a run, a placed selection starts at or after
+                    // `range.start`, where every later edit ends, and maps
+                    // past text inserted at its start; an empty one lies
+                    // past it unless no text is inserted. So later edits
+                    // only shift it, but for a later run's inserts, which
+                    // the run settles.
+                    std.debug.assert(range.start == range.end or !placed.isEmpty() or placed.head > range.start or inserted.len == 0);
+                    break :placed placed;
+                },
+                .select_inserted => insertedSelection(own, range.start + @intFromBool(broken), text.len),
             };
-            // A placed selection starts at or after `range.start`, where
-            // every later edit ends, and maps past text inserted at its
-            // start; an empty one lies past it unless no text is inserted.
-            // So later edits only shift it.
-            std.debug.assert(!placed.isEmpty() or placed.head > range.start or self.text.len == 0);
+            const before_edit = shift;
             for (tx.changes.items[made..]) |change| shift +%= change.new_end -% change.old_end;
-            items[next - 1] = .{ .anchor = placed.anchor -% shift, .head = placed.head -% shift };
+            if (range.start == range.end) {
+                if (run == null) run = .{ .at = range.start, .high = index, .shift = before_edit };
+                if (broken) run.?.broken = index;
+                items[index] = placed;
+            } else {
+                items[index] = .{ .anchor = placed.anchor -% shift, .head = placed.head -% shift };
+            }
             next -= 1;
         }
+    }
+
+    /// Settle `run`'s selections, `items[low .. run.high + 1]`, placed but
+    /// not shifted, now that `shift` sums the edits so far. Each moves past
+    /// what the run's earlier selections inserted at its range, as
+    /// `placement` says, then is stored less `shift`.
+    fn settle(self: TextTransform, run: Run, items: []Selection, low: usize, shift: usize) void {
+        // What the run's selections before this one inserted.
+        var before: usize = 0;
+        for (items[low .. run.high + 1], low..) |*sel, index| {
+            const moved: Selection = switch (self.placement) {
+                .keep => sel.map(insertion(run.at, before)),
+                .select_inserted => .{ .anchor = sel.anchor + before, .head = sel.head + before },
+            };
+            sel.* = .{ .anchor = moved.anchor -% shift, .head = moved.head -% shift };
+            before += self.text.at(index).len + @intFromBool(run.broken == index);
+        }
+        std.debug.assert(before == shift -% run.shift);
+        // Selections placed before the run that start at or before its
+        // offset move as mapping through its inserts moves them, which a
+        // shift doesn't: a `next_line` run can lie inside the selection
+        // after it, which starts on the line before the run, and with text
+        // per selection, cursors whose text neighbours deleted can end at a
+        // `character_before` run at the start of the text. They are the
+        // selections right after the run; the next one that starts past
+        // the run and every one after it lie past it. New text lies at or
+        // past the run, which shifts it.
+        if (self.placement == .keep) for (items[run.high + 1 ..]) |*sel| {
+            const placed: Selection = .{ .anchor = sel.anchor +% run.shift, .head = sel.head +% run.shift };
+            if (placed.range().start > run.at) break;
+            const moved = placed.map(insertion(run.at, before));
+            sel.* = .{ .anchor = moved.anchor -% shift, .head = moved.head -% shift };
+        };
+    }
+};
+
+/// Inserting `len` bytes at `at`, for mapping, which reads only a change's
+/// offsets.
+fn insertion(at: ByteOffset, len: usize) document.Change {
+    return .{
+        .start = at,
+        .old_end = at,
+        .new_end = at + len,
+        .start_point = .{ .row = 0, .column = 0 },
+        .old_end_point = .{ .row = 0, .column = 0 },
+        .new_end_point = .{ .row = 0, .column = 0 },
+        .version = 0,
+    };
+}
+
+/// Selections whose addresses are the same empty range, `at`, from index
+/// `high` down to the one being edited: placed in the order of their edits,
+/// from `high` down, after edits summing to `shift`.
+const Run = struct {
+    at: ByteOffset,
+    high: usize,
+    shift: usize,
+    /// The selection that got a line break before its text.
+    broken: ?usize = null,
+};
+
+/// Whether a transform adds a line break before the text of the first
+/// selection whose `next_line` is the end of a text without a final line
+/// break, and where that text's last line starts.
+const LineBreak = union(enum) {
+    none,
+    /// The text's end, and its last line's start.
+    at: struct { end: ByteOffset, last_line: ByteOffset },
+
+    fn of(doc: *const Document, address: TextTransform.Address) LineBreak {
+        const end = doc.len();
+        if (address != .next_line or end == 0 or doc.rope.byteAt(end - 1) == '\n') return .none;
+        return .{ .at = .{ .end = end, .last_line = (doc.lineAt(end) catch unreachable).start } };
+    }
+
+    /// Whether selection `index` of `items` gets the line break: its range
+    /// is at the text's end and no selection before it is on the last line.
+    /// The text before `range.start` must be as it was.
+    fn before(self: LineBreak, doc: *const Document, items: []const Selection, index: usize, range: Range) bool {
+        const at = switch (self) {
+            .none => return false,
+            .at => |at| at,
+        };
+        return range.start == at.end and (index == 0 or lastOf(doc, items[index - 1]) < at.last_line);
     }
 };
 
@@ -159,6 +367,27 @@ fn keep(offset: ByteOffset, range: Range, len: usize) ByteOffset {
     if (offset >= range.end) return offset - range.end + range.start + len;
     if (offset <= range.start) return offset;
     return range.start + len;
+}
+
+/// The `len` bytes at `start`, pointing the way `own` pointed.
+fn insertedSelection(own: Selection, start: ByteOffset, len: usize) Selection {
+    if (own.head < own.anchor) return .{ .anchor = start + len, .head = start };
+    return .{ .anchor = start, .head = start + len };
+}
+
+/// The offset of the selection's last character, or of its start when it
+/// is empty.
+fn lastOf(doc: *const Document, sel: Selection) ByteOffset {
+    const range = sel.range();
+    if (range.start == range.end) return range.start;
+    return doc.previousBoundary(range.end) catch unreachable;
+}
+
+/// The start of the line after the one holding `offset`, or the end of the
+/// text on the last line.
+fn nextLineStart(doc: *const Document, offset: ByteOffset) ByteOffset {
+    const line = doc.lineAt(offset) catch unreachable;
+    return if (line.end < doc.len()) line.end + 1 else doc.len();
 }
 
 fn expectText(doc: *const Document, expected: []const u8) !void {
@@ -233,6 +462,8 @@ test "insert types before every selection" {
     // Invalid or empty text changes nothing.
     tx.clear();
     try std.testing.expectError(error.InvalidUtf8, TextTransform.insert("\xff").apply(gpa, &doc, &own, &tx));
+    try std.testing.expectError(error.InvalidUtf8, (TextTransform{ .address = .start, .text = .{ .each = &.{ "a", "\xff" } } }).apply(gpa, &doc, &own, &tx));
+    try std.testing.expectError(error.EmptyText, (TextTransform{ .address = .start, .text = .{ .each = &.{} } }).apply(gpa, &doc, &own, &tx));
     try TextTransform.insert("").apply(gpa, &doc, &own, &tx);
     try std.testing.expectEqual(0, tx.changes.items.len);
     try std.testing.expectEqual(6, doc.version);
@@ -327,7 +558,7 @@ test "replacing a selection's text selects the new text" {
 
     var tx: Transaction = .{};
     defer tx.deinit(gpa);
-    try (TextTransform{ .address = .selection, .text = "12345" }).apply(gpa, &doc, &own, &tx);
+    try (TextTransform{ .address = .selection, .text = .{ .one = "12345" } }).apply(gpa, &doc, &own, &tx);
     other.map(&doc, tx.changes.items);
     ending.map(&doc, tx.changes.items);
     try expectText(&doc, "12345 1234512345hree");
@@ -392,37 +623,71 @@ test "insert keeps what it typed when allocation fails" {
 /// every later edit and so takes time quadratic in selections. Tests check
 /// `apply` against it.
 fn applyReference(self: TextTransform, gpa: Allocator, doc: *Document, selections: *Selections, tx: *Transaction) !void {
+    try self.text.validate();
     const items = selections.items.items;
     const first = tx.changes.items.len;
+    // Every address from the text as it was. Not from `gpa`, whose
+    // allocations must match `apply`'s.
+    const ranges = try std.testing.allocator.alloc(Range, items.len);
+    defer std.testing.allocator.free(ranges);
+    for (items, ranges) |sel, *range| range.* = self.address.of(doc, sel, std.math.maxInt(ByteOffset));
+    // The first selection at the end of a text without a final line break.
+    const end = doc.len();
+    const broken_index: ?usize = if (self.address == .next_line and end > 0 and doc.rope.byteAt(end - 1) != '\n')
+        for (ranges, 0..) |range, index| {
+            if (range.start == end) break index;
+        } else null
+    else
+        null;
+
     var next = items.len;
     defer {
         for (items[0..next]) |*sel| {
             for (tx.changes.items[first..]) |change| sel.* = sel.map(change);
         }
+        selections.sortByStart();
         selections.widenAndMerge(doc);
     }
-    var limit: ByteOffset = std.math.maxInt(ByteOffset);
     while (next > 0) {
-        const own = items[next - 1];
-        const range = self.address.of(doc, own);
-        std.debug.assert(range.end <= limit);
-        limit = range.start;
+        const index = next - 1;
+        const own = items[index];
+        const range = ranges[index];
+        const text = self.text.at(index);
+        const broken = broken_index == index;
+        const inserted = if (broken) try std.mem.concat(gpa, u8, &.{ "\n", text }) else text;
+        defer if (broken) gpa.free(inserted);
 
         const made = tx.changes.items.len;
-        tx.replace(gpa, doc, range, self.text) catch |err| switch (err) {
+        tx.replace(gpa, doc, range, inserted) catch |err| switch (err) {
             error.InvalidUtf8, error.InvalidRange => unreachable,
             else => |e| return e,
         };
-        var placed = own;
-        for (tx.changes.items[first..made]) |change| placed = placed.map(change);
-        if (tx.changes.items.len > made) placed = .{
-            .anchor = keep(placed.anchor, range, self.text.len),
-            .head = keep(placed.head, range, self.text.len),
+        const placed = switch (self.placement) {
+            .keep => placed: {
+                var placed = own;
+                for (tx.changes.items[first..made]) |change| placed = placed.map(change);
+                if (tx.changes.items.len > made) placed = .{
+                    .anchor = keep(placed.anchor, range, inserted.len),
+                    .head = keep(placed.head, range, inserted.len),
+                };
+                break :placed placed;
+            },
+            .select_inserted => insertedSelection(own, range.start + @intFromBool(broken), text.len),
         };
         for (items[next..]) |*sel| {
-            for (tx.changes.items[made..]) |change| sel.* = sel.map(change);
+            for (tx.changes.items[made..]) |change| sel.* = switch (self.placement) {
+                .keep => sel.map(change),
+                // New text lies at or after every later edit's end.
+                .select_inserted => sel: {
+                    std.debug.assert(@min(sel.anchor, sel.head) >= change.old_end);
+                    break :sel .{
+                        .anchor = sel.anchor - change.old_end + change.new_end,
+                        .head = sel.head - change.old_end + change.new_end,
+                    };
+                },
+            };
         }
-        items[next - 1] = placed;
+        items[index] = placed;
         next -= 1;
     }
 }
@@ -499,12 +764,78 @@ fn expectSameText(a: *const Document, b: *const Document) !void {
     try std.testing.expectEqualStrings(right, left);
 }
 
+/// Apply `text_transform` to `text` at `sels`, which must be sorted and
+/// apart, with `apply` and with the reference, failing both at allocation
+/// `fail_index` when given, and fail unless both agree.
+fn expectApplyAgrees(text: []const u8, sels: []const Selection, primary: usize, text_transform: TextTransform, fail_index: ?usize) !void {
+    const gpa = std.testing.allocator;
+    var failing: std.testing.FailingAllocator = .init(gpa, .{ .resize_fail_index = 0 });
+    var ref_failing: std.testing.FailingAllocator = .init(gpa, .{ .resize_fail_index = 0 });
+    var doc = try Document.init(text, failing.allocator());
+    defer doc.deinit();
+    var ref_doc = try Document.init(text, ref_failing.allocator());
+    defer ref_doc.deinit();
+    var own: Selections = .{ .items = .empty, .primary = primary };
+    defer own.deinit(gpa);
+    try own.items.appendSlice(gpa, sels);
+    var ref_own = try cloneSelections(gpa, &own);
+    defer ref_own.deinit(gpa);
+
+    if (fail_index) |index| {
+        failing.fail_index = failing.alloc_index + index;
+        ref_failing.fail_index = ref_failing.alloc_index + index;
+    }
+    var tx: Transaction = .{};
+    defer tx.deinit(failing.allocator());
+    var ref_tx: Transaction = .{};
+    defer ref_tx.deinit(ref_failing.allocator());
+    const result = text_transform.apply(failing.allocator(), &doc, &own, &tx);
+    const ref_result = applyReference(text_transform, ref_failing.allocator(), &ref_doc, &ref_own, &ref_tx);
+    try std.testing.expectEqual(ref_result, result);
+    try expectSameText(&doc, &ref_doc);
+    try std.testing.expectEqualSlices(document.Change, ref_tx.changes.items, tx.changes.items);
+    try std.testing.expectEqualSlices(Selection, ref_own.items.items, own.items.items);
+    try std.testing.expectEqual(ref_own.primary, own.primary);
+}
+
+test "apply agrees with the reference where selections share an address" {
+    // Cursors on one line, whose next line is a run of inserts after them.
+    try expectApplyAgrees("babb😀a", &.{
+        .{ .anchor = 2, .head = 3 },
+        .{ .anchor = 3, .head = 4 },
+        .{ .anchor = 4, .head = 8 },
+        .{ .anchor = 8, .head = 9 },
+    }, 0, .{ .address = .next_line, .text = .{ .one = "L\n" } }, null);
+    // A selection starting on the line before such a run holds the run.
+    try expectApplyAgrees("aéab😀ab😀\na\n", &.{
+        .{ .anchor = 3, .head = 0 },
+        .{ .anchor = 4, .head = 3 },
+        .{ .anchor = 5, .head = 17 },
+    }, 0, .{ .address = .next_line, .text = .{ .one = "YZ" } }, null);
+    // Cursors whose characters neighbours deleted end at an insert at the
+    // start of the text, and stay before it.
+    try expectApplyAgrees("\n\nb😀😀é😀b\n", &.{
+        .{ .anchor = 0, .head = 1 },
+        .{ .anchor = 1, .head = 2 },
+        .{ .anchor = 2, .head = 3 },
+        .{ .anchor = 3, .head = 7 },
+        .{ .anchor = 7, .head = 19 },
+    }, 3, .{ .address = .character_before, .text = .{ .each = &.{ "é", "" } } }, null);
+    // New text at a line's start comes before a selection the edits didn't
+    // reach on that line.
+    try expectApplyAgrees("é😀\naab\na", &.{
+        .{ .anchor = 2, .head = 6 },
+        .{ .anchor = 6, .head = 7 },
+        .{ .anchor = 7, .head = 12 },
+    }, 0, .{ .address = .line_start, .text = .{ .one = "L\n" }, .placement = .select_inserted }, 2);
+}
+
 test "apply and mapping agree with mapping through every edit" {
     const gpa = std.testing.allocator;
     var prng: std.Random.DefaultPrng = .init(0xf1e);
     const random = prng.random();
     const pieces = [_][]const u8{ "a", "b", "é", "\n", "😀" };
-    const texts = [_][]const u8{ "", "X", "YZ", "é" };
+    const texts = [_][]const u8{ "", "X", "YZ", "é", "L\n" };
     for (0..4000) |_| {
         var text: std.ArrayList(u8) = .empty;
         defer text.deinit(gpa);
@@ -538,9 +869,12 @@ test "apply and mapping agree with mapping through every edit" {
 
         // Two text transforms, the first sometimes failing partway.
         for (0..2) |round| {
+            var values: [3][]const u8 = undefined;
+            for (&values) |*value| value.* = texts[random.uintLessThan(usize, texts.len)];
             const text_transform: TextTransform = .{
                 .address = random.enumValue(TextTransform.Address),
-                .text = texts[random.uintLessThan(usize, texts.len)],
+                .text = if (random.boolean()) .{ .one = values[0] } else .{ .each = values[0 .. 1 + random.uintLessThan(usize, values.len)] },
+                .placement = random.enumValue(TextTransform.Placement),
             };
             if (round == 0 and random.uintLessThan(usize, 4) == 0) {
                 const fail_after = random.uintLessThan(usize, 6);

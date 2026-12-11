@@ -13,7 +13,7 @@ selection and report the changes. A `Buffer` owns a document, its syntax
 tree and its selection sets, passes every edit's changes to all of them,
 keeps an undo history, and opens and saves the document's file. A `View`
 turns keys into actions through a keymap, in a mode, at its own selection
-set in a buffer.
+set in a buffer. `Registers` hold yanked text that views paste.
 
 ## Design principle
 
@@ -189,7 +189,9 @@ The implementation and tests live together in
   stay apart. As in Helix, a merged selection points backward only when
   every selection merged into it does; otherwise it points forward. `add`
   makes the new selection the primary, and the primary stays on whatever
-  it merges into.
+  it merges into. When selections out of order are sorted again, those
+  with the same start go by end, so an empty one merges into the selection
+  whose end it touches whatever order they had.
 - **Every selection is at least one character wide.** The exception is an
   empty selection at the end of the text, where no character follows; an
   empty document has only that. `init`, `add`, `map` and `move` widen an
@@ -228,15 +230,21 @@ The implementation and tests live together in
   `SelectionTransform` changes selections and only reads the text; a
   `TextTransform` changes the text its selections address. Only text
   transforms are edits.
-- **A text transform is an address and a replacement.** At every
-  selection it replaces the range its `address` gives with its `text`:
-  `selection` addresses the selection's own text, `start` the empty range
-  at its start, and `character_before` the character before its start,
-  empty at the start of the text. `delete` is the selection with no text,
-  `delete_backward` the character before with no text, and `insert(text)`
-  the start with `text`. Text that isn't valid UTF-8 fails with
-  `InvalidUtf8` before any edit; an empty range with no text changes
-  nothing.
+- **A text transform is an address, text and a placement.** At every
+  selection it replaces the range its `address` gives with the selection's
+  text: `selection` addresses the selection's own text, `start` and `end`
+  the empty range at its start and end, `character_before` the character
+  before its start, empty at the start of the text, `line_start` the start
+  of its first line, and `next_line` the start of the line after its last.
+  After a last line without a line break, `next_line` is the end of the
+  text, and the first selection there gets a line break before its text.
+  The text is `one` for every selection, or `each`, one value per
+  selection in order, where selections past the last value get the last.
+  `delete` is the selection with no text, `delete_backward` the character
+  before with no text, and `insert(text)` the start with `text`. Text that
+  isn't valid UTF-8 fails with `InvalidUtf8`, and `each` with no values
+  fails with `EmptyText`, both before any edit; an empty range with no
+  text changes nothing.
 - **Edits go back to front.** An edit only shifts text after it, so each
   address uses its selection's offsets as they were; addresses must not
   overlap. Each replacement is one edit through a `Transaction`, which
@@ -244,16 +252,21 @@ The implementation and tests live together in
   `Buffer` passes the changes to everything else that follows the
   document: other `Selections` through `map`, and `Syntax` through `edit`,
   which reparses once per edit.
-- **Each selection keeps its own text.** For its own replacement, offsets
-  after the replaced range shift, offsets at or before its start stay, and
-  offsets inside it move to the end of the new text. Other selections'
-  replacements move it as `map` does. So a deleted selection becomes a
-  cursor on the character after it, typed text goes before a selection
-  and the next keystroke lands after it, a selection whose text was
-  replaced covers the new text, and a cursor at the end of the text stays
-  at the end. Selections then widen and merge as `Selections` requires:
-  neighbouring cursors that delete each other's characters merge. Placing
-  them takes time linear in selections and edits.
+- **By default, each selection keeps its own text.** For its own
+  replacement, offsets at or after the end of the replaced range shift,
+  other offsets at or before its start stay, and offsets inside it move to
+  the end of the new text. Other selections' replacements move it as `map`
+  does. So a deleted selection becomes a cursor on the character after it,
+  typed text goes before a selection and the next keystroke lands after
+  it, a selection whose text was replaced covers the new text, and a
+  cursor at the end of the text stays at the end.
+- **Or each selection selects its new text,** pointing the way it pointed,
+  with the `select_inserted` placement. Other selections' new text at the
+  same offset, as at the start of a shared line, comes before it in the
+  order of the selections.
+- **Selections are then sorted, widened and merged** as `Selections`
+  requires: neighbouring cursors that delete each other's characters
+  merge. Placing them takes time linear in selections and edits.
 - **A failed edit keeps what it changed.** When an edit fails, from
   allocation or version overflow, the edits before it stay, the
   transaction holds exactly those, every selection is placed for them, and
@@ -367,5 +380,31 @@ the keys are in [src/keymap.zig](src/keymap.zig) and actions in
   what a count means: moves by characters or words and line selection
   multiply by it, undo and redo repeat, other actions ignore it.
 - **Unbound keys.** In insert mode, an unbound character without Ctrl or
-  Alt is typed. Any other unbound key cancels a count or prefix and does
-  nothing else.
+  Alt is typed. Any other unbound key cancels a count, prefix or register
+  and does nothing else.
+- **`"` chooses a register for the next key.** The character typed after
+  `"` names the register the next key's actions use, `"` by default; a
+  count typed before `"` carries over. Any other key cancels both.
+
+## Current register behavior
+
+The implementation and tests live in [src/register.zig](src/register.zig);
+yanking and pasting are in [src/view.zig](src/view.zig).
+
+- **A register holds one value per selection.** `Registers` maps a
+  character to a list of text values, which it owns; writing a register
+  replaces its values. `_` discards what is written and reads as empty.
+  Views share the `Registers` they are given.
+- **Yank copies each selection's text** into the register (`y`). `d` and
+  `c` yank before deleting; `Alt-d` and `Alt-c` don't.
+- **Paste inserts the values and selects them.** `p` inserts after each
+  selection and `P` before it, in one undo step. Values go to the
+  selections in order, the last to every selection past the last value,
+  and a count repeats each value. When any value ends with a line break,
+  the values go on lines of their own: `p` at the start of the line after
+  each selection's last line, `P` at the start of its first line.
+- **Replace swaps each non-empty selection's text** for the values, in the
+  same order and with a count as paste (`R`); empty selections get none,
+  and the new text stays selected.
+- **Yanking, deleting, pasting and replacing leave select mode,** as in
+  Helix.

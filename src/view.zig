@@ -15,6 +15,7 @@ const selection = @import("selection.zig");
 const Selection = selection.Selection;
 const Selections = selection.Selections;
 const Motion = selection.Motion;
+const Registers = @import("register.zig").Registers;
 
 pub const Mode = enum { normal, insert, select };
 
@@ -22,19 +23,30 @@ pub const Mode = enum { normal, insert, select };
 /// keys typed so far of a binding that isn't complete. Keys go through the
 /// current mode's table of `keymap` into actions.
 pub const View = struct {
-    /// Borrowed; must outlive the view.
+    /// Borrowed, as are `keymap` and `registers`; each must outlive the view.
     buffer: *Buffer,
     selections: SelectionSetId,
     keymap: *const Keymap,
+    /// Shared with other views.
+    registers: *Registers,
     mode: Mode = .normal,
     /// A count typed in normal or select mode.
     count: ?usize = null,
     /// The nested table a prefix such as `g` reached.
     prefix: ?[]const Binding = null,
+    /// The register `"` chose for the next key's actions.
+    register: ?u21 = null,
+    /// Whether `"` waits for the register's name.
+    awaiting_register: bool = false,
 
     /// A view whose selection set holds `initial`, in normal mode.
-    pub fn init(buffer: *Buffer, initial: Selection, map: *const Keymap) std.mem.Allocator.Error!View {
-        return .{ .buffer = buffer, .selections = try buffer.addSelectionSet(initial), .keymap = map };
+    pub fn init(buffer: *Buffer, initial: Selection, map: *const Keymap, registers: *Registers) std.mem.Allocator.Error!View {
+        return .{
+            .buffer = buffer,
+            .selections = try buffer.addSelectionSet(initial),
+            .keymap = map,
+            .registers = registers,
+        };
     }
 
     /// Remove the view's selection set from its buffer.
@@ -49,11 +61,26 @@ pub const View = struct {
     }
 
     /// Handle one key. A key bound to actions performs them with the count
-    /// typed before it; a key bound to a table waits for the next key. In
-    /// normal and select mode an unbound digit adds to the count, `0` only
-    /// after another digit; in insert mode an unbound character without
-    /// Ctrl or Alt is typed. Any other unbound key cancels a count or prefix.
+    /// and register typed before it; a key bound to a table waits for the
+    /// next key. After `"`, a character without Ctrl or Alt names the
+    /// register, and any other key cancels it and the count. In normal and
+    /// select mode an unbound digit adds to the count, `0` only after
+    /// another digit; in insert mode an unbound character without Ctrl or
+    /// Alt is typed. Any other unbound key cancels a count, prefix or
+    /// register.
     pub fn handle(self: *View, key: Key) !void {
+        if (self.awaiting_register) {
+            self.awaiting_register = false;
+            switch (key.code) {
+                .char => |c| if (!key.ctrl and !key.alt) {
+                    self.register = c;
+                    return;
+                },
+                else => {},
+            }
+            self.clearPending();
+            return;
+        }
         const bindings = self.prefix orelse self.keymap.table(self.mode);
         if (keymap.lookup(bindings, key)) |then| switch (then) {
             .table => |nested| {
@@ -62,7 +89,13 @@ pub const View = struct {
             },
             .actions => |actions| {
                 const count = self.count;
-                self.clearPending();
+                self.count = null;
+                self.prefix = null;
+                // The register lasts for these actions, unless they wait
+                // for another.
+                defer if (!self.awaiting_register) {
+                    self.register = null;
+                };
                 // Actions stop at the first error; the ones before it stay.
                 for (actions) |each| try self.perform(each, count);
                 return;
@@ -91,8 +124,9 @@ pub const View = struct {
     }
 
     /// Carry out `action`. Moves by characters or words and line selection
-    /// multiply by `count`, and undo and redo repeat; other actions ignore
-    /// it.
+    /// multiply by `count`, undo and redo repeat, paste and replace repeat
+    /// each value, and `await_register` keeps it for the next key; other
+    /// actions ignore it.
     pub fn perform(self: *View, act: Action, count: ?usize) !void {
         const times = count orelse 1;
         switch (act) {
@@ -129,8 +163,91 @@ pub const View = struct {
                     self.buffer.endStep(self.selections);
                     self.buffer.beginStep(self.selections);
                 },
+                .await_register => {
+                    self.awaiting_register = true;
+                    self.count = count;
+                },
+            },
+            .registers => |register_action| {
+                const name = self.register orelse Registers.default;
+                switch (register_action) {
+                    .yank => try self.yank(name),
+                    .paste => |where| try self.paste(name, where, times),
+                    .replace => try self.replace(name, times),
+                }
             },
         }
+    }
+
+    /// Copy each selection's text into register `name`.
+    fn yank(self: *View, name: u21) !void {
+        if (name == Registers.discard) return;
+        const gpa = self.registers.gpa;
+        const doc = &self.buffer.document;
+        const items = self.selectionSet().items.items;
+        const values = try gpa.alloc([]u8, items.len);
+        var made: usize = 0;
+        errdefer {
+            for (values[0..made]) |value| gpa.free(value);
+            gpa.free(values);
+        }
+        for (items) |sel| {
+            // Selections hold valid ranges.
+            values[made] = doc.slice(sel.range(), gpa) catch |err| switch (err) {
+                error.InvalidRange => unreachable,
+                else => |e| return e,
+            };
+            made += 1;
+        }
+        try self.registers.put(name, values);
+    }
+
+    /// Insert register `name`'s values, each `count` times, after or before
+    /// the selections, which then select them. When a value ends with a line
+    /// break, they go on lines of their own: before the selections' first
+    /// lines or after their last.
+    fn paste(self: *View, name: u21, where: action.Paste, count: usize) !void {
+        const values = self.registers.get(name);
+        if (values.len == 0) return;
+        const linewise = for (values) |value| {
+            if (std.mem.endsWith(u8, value, "\n")) break true;
+        } else false;
+        const gpa = self.buffer.gpa;
+        var repeated: Repeated = try .init(gpa, values, count);
+        defer repeated.deinit(gpa);
+        try self.buffer.edit(self.selections, .{
+            .address = switch (where) {
+                .after => if (linewise) .next_line else .end,
+                .before => if (linewise) .line_start else .start,
+            },
+            .text = .{ .each = repeated.values },
+            .placement = .select_inserted,
+        });
+    }
+
+    /// Replace each non-empty selection's text with register `name`'s
+    /// values, each `count` times, in order, as Helix does: the last value
+    /// goes to every selection past the last value, and empty selections
+    /// get none.
+    fn replace(self: *View, name: u21, count: usize) !void {
+        const values = self.registers.get(name);
+        if (values.len == 0) return;
+        const gpa = self.buffer.gpa;
+        var repeated: Repeated = try .init(gpa, values, count);
+        defer repeated.deinit(gpa);
+        const items = self.selectionSet().items.items;
+        const texts = try gpa.alloc([]const u8, items.len);
+        defer gpa.free(texts);
+        var next: usize = 0;
+        for (items, texts) |sel, *text| {
+            if (sel.isEmpty()) {
+                text.* = "";
+                continue;
+            }
+            text.* = repeated.values[@min(next, repeated.values.len - 1)];
+            next += 1;
+        }
+        try self.buffer.edit(self.selections, .{ .address = .selection, .text = .{ .each = texts } });
     }
 
     /// Insert mode is one undo step: entering it opens one, leaving closes it.
@@ -144,6 +261,42 @@ pub const View = struct {
     fn clearPending(self: *View) void {
         self.count = null;
         self.prefix = null;
+        self.register = null;
+    }
+};
+
+/// Values each repeated `count` times; the values themselves when `count`
+/// is 1.
+const Repeated = struct {
+    values: []const []const u8,
+    bytes: []u8 = &.{},
+    list: [][]const u8 = &.{},
+
+    fn init(gpa: std.mem.Allocator, values: []const []const u8, count: usize) std.mem.Allocator.Error!Repeated {
+        if (count == 1) return .{ .values = values };
+        var total: usize = 0;
+        for (values) |value| {
+            const each = std.math.mul(usize, value.len, count) catch return error.OutOfMemory;
+            total = std.math.add(usize, total, each) catch return error.OutOfMemory;
+        }
+        const bytes = try gpa.alloc(u8, total);
+        errdefer gpa.free(bytes);
+        const list = try gpa.alloc([]const u8, values.len);
+        var at: usize = 0;
+        for (values, list) |value, *item| {
+            const start = at;
+            for (0..count) |_| {
+                @memcpy(bytes[at..][0..value.len], value);
+                at += value.len;
+            }
+            item.* = bytes[start..at];
+        }
+        return .{ .values = list, .bytes = bytes, .list = list };
+    }
+
+    fn deinit(self: *Repeated, gpa: std.mem.Allocator) void {
+        gpa.free(self.bytes);
+        gpa.free(self.list);
     }
 };
 
@@ -203,7 +356,9 @@ test "View moves with counts and prefixes" {
     const gpa = std.testing.allocator;
     var buffer = try Buffer.init(gpa, "  abcdef\nxy", null);
     defer buffer.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default);
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
     defer view.deinit();
 
     try press(&view, "3l");
@@ -231,7 +386,9 @@ test "View cancels a count or prefix on an unbound key" {
     const gpa = std.testing.allocator;
     var buffer = try Buffer.init(gpa, "abcdef", null);
     defer buffer.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default);
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
     defer view.deinit();
 
     // `g` then an unbound key: nothing happens, and `l` moves one.
@@ -255,7 +412,9 @@ test "View extends in select mode" {
     const gpa = std.testing.allocator;
     var buffer = try Buffer.init(gpa, "abcdef", null);
     defer buffer.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default);
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
     defer view.deinit();
 
     try press(&view, "vll");
@@ -276,7 +435,9 @@ test "View deletes in normal and select mode" {
     const gpa = std.testing.allocator;
     var buffer = try Buffer.init(gpa, "abcdef", null);
     defer buffer.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default);
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
     defer view.deinit();
 
     try press(&view, "d");
@@ -292,7 +453,9 @@ test "View makes each insert session one undo step" {
     const gpa = std.testing.allocator;
     var buffer = try Buffer.init(gpa, "x", null);
     defer buffer.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default);
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
     defer view.deinit();
 
     try press(&view, "ihello<esc>");
@@ -323,7 +486,9 @@ test "View checkpoints an insert session with Ctrl-s" {
     const gpa = std.testing.allocator;
     var buffer = try Buffer.init(gpa, "x", null);
     defer buffer.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default);
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
     defer view.deinit();
 
     try press(&view, "iab<C-s>cd<esc>");
@@ -338,7 +503,9 @@ test "View changes a selection as one undo step" {
     const gpa = std.testing.allocator;
     var buffer = try Buffer.init(gpa, "abc", null);
     defer buffer.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 2 }, &keymap.default);
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 2 }, &keymap.default, &registers);
     defer view.deinit();
 
     try press(&view, "cxy");
@@ -353,7 +520,9 @@ test "View types special keys and any character in insert mode" {
     const gpa = std.testing.allocator;
     var buffer = try Buffer.init(gpa, "x", null);
     defer buffer.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default);
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
     defer view.deinit();
 
     // Digits and keys bound in normal mode are typed.
@@ -370,7 +539,9 @@ test "View splits an insert session where another set edits" {
     const gpa = std.testing.allocator;
     var buffer = try Buffer.init(gpa, "x-", null);
     defer buffer.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default);
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
     defer view.deinit();
     const agent = try buffer.addSelectionSet(.{ .anchor = 1, .head = 2 });
 
@@ -391,7 +562,9 @@ test "View selects words and lines" {
     // Spaces at 3 and 7, LF at 13.
     var buffer = try Buffer.init(gpa, "one two three\nfour", null);
     defer buffer.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default);
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
     defer view.deinit();
 
     try press(&view, "w");
@@ -416,10 +589,234 @@ test "View multiplies line selection by a count" {
     const gpa = std.testing.allocator;
     var buffer = try Buffer.init(gpa, "a\nb\nc", null);
     defer buffer.deinit();
-    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default);
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
     defer view.deinit();
     try press(&view, "2x");
     try expectSelections(&view, &.{.{ .anchor = 0, .head = 4 }});
     try press(&view, "x");
     try expectSelections(&view, &.{.{ .anchor = 0, .head = 5 }});
+}
+
+/// Set register `name` to copies of `texts`.
+fn setRegister(registers: *Registers, name: u21, texts: []const []const u8) !void {
+    const gpa = registers.gpa;
+    const values = try gpa.alloc([]u8, texts.len);
+    var made: usize = 0;
+    errdefer {
+        for (values[0..made]) |value| gpa.free(value);
+        gpa.free(values);
+    }
+    for (texts) |text| {
+        values[made] = try gpa.dupe(u8, text);
+        made += 1;
+    }
+    try registers.put(name, values);
+}
+
+fn expectRegister(registers: *const Registers, name: u21, expected: []const []const u8) !void {
+    const values = registers.get(name);
+    try std.testing.expectEqual(expected.len, values.len);
+    for (expected, values) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "View yanks and pastes after and before" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "one two three", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    defer view.deinit();
+
+    try press(&view, "wy");
+    try expectRegister(&registers, Registers.default, &.{"one "});
+    // The pasted text is selected, and undoes in one step.
+    try press(&view, "p");
+    try expectText(&buffer, "one one two three");
+    try expectSelections(&view, &.{.{ .anchor = 4, .head = 8 }});
+    try press(&view, "u");
+    try expectText(&buffer, "one two three");
+    try expectSelections(&view, &.{.{ .anchor = 0, .head = 4 }});
+    try press(&view, "P");
+    try expectText(&buffer, "one one two three");
+    try expectSelections(&view, &.{.{ .anchor = 0, .head = 4 }});
+    // A count repeats the value.
+    try press(&view, "u2p");
+    try expectText(&buffer, "one one one two three");
+    try expectSelections(&view, &.{.{ .anchor = 4, .head = 12 }});
+}
+
+test "View pastes whole lines on lines of their own" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "a\nb\nc", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    defer view.deinit();
+
+    try press(&view, "xyp");
+    try expectText(&buffer, "a\na\nb\nc");
+    try expectSelections(&view, &.{.{ .anchor = 2, .head = 4 }});
+    try press(&view, "uP");
+    try expectText(&buffer, "a\na\nb\nc");
+    try expectSelections(&view, &.{.{ .anchor = 0, .head = 2 }});
+    try press(&view, "u3p");
+    try expectText(&buffer, "a\na\na\na\nb\nc");
+    try expectSelections(&view, &.{.{ .anchor = 2, .head = 8 }});
+    // After a last line without a line break, one goes before the lines.
+    try press(&view, "u;lllp");
+    try expectText(&buffer, "a\nb\nc\na\n");
+    try expectSelections(&view, &.{.{ .anchor = 6, .head = 8 }});
+}
+
+test "View pastes after the last line once for every cursor on it" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "ab", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    try setRegister(&registers, Registers.default, &.{ "x\n", "y\n" });
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    defer view.deinit();
+    try buffer.addSelection(view.selections, .{ .anchor = 1, .head = 2 });
+
+    try press(&view, "p");
+    try expectText(&buffer, "ab\nx\ny\n");
+    try expectSelections(&view, &.{ .{ .anchor = 3, .head = 5 }, .{ .anchor = 5, .head = 7 } });
+}
+
+test "View gives each selection its own value" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "a b c", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    defer view.deinit();
+    try buffer.addSelection(view.selections, .{ .anchor = 2, .head = 3 });
+
+    try press(&view, "y");
+    try expectRegister(&registers, Registers.default, &.{ "a", "b" });
+    // Past the last value, the last repeats.
+    try buffer.addSelection(view.selections, .{ .anchor = 4, .head = 5 });
+    try press(&view, "p");
+    try expectText(&buffer, "aa bb cb");
+    try expectSelections(&view, &.{ .{ .anchor = 1, .head = 2 }, .{ .anchor = 4, .head = 5 }, .{ .anchor = 7, .head = 8 } });
+
+    // Replacing, with a count; the replaced text stays selected.
+    try press(&view, "2R");
+    try expectText(&buffer, "aaa bbb cbb");
+    try expectSelections(&view, &.{ .{ .anchor = 1, .head = 3 }, .{ .anchor = 5, .head = 7 }, .{ .anchor = 9, .head = 11 } });
+}
+
+test "View replaces nothing at an empty selection" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    try setRegister(&registers, Registers.default, &.{"x"});
+    var view = try View.init(&buffer, .point(0), &keymap.default, &registers);
+    defer view.deinit();
+    try press(&view, "R");
+    try expectText(&buffer, "");
+    try press(&view, "p");
+    try expectText(&buffer, "x");
+}
+
+test "View chooses registers and yanks what it deletes" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "ab", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    defer view.deinit();
+
+    try press(&view, "\"ayl\"ap");
+    try expectRegister(&registers, 'a', &.{"a"});
+    try expectRegister(&registers, Registers.default, &.{});
+    try expectText(&buffer, "aba");
+    try std.testing.expectEqual(null, view.register);
+    // `_` discards; `Alt-d` doesn't yank; `d` does.
+    try press(&view, "\"_d");
+    try expectText(&buffer, "ab");
+    try expectRegister(&registers, Registers.default, &.{});
+    try press(&view, "h<A-d>");
+    try expectText(&buffer, "a");
+    try expectRegister(&registers, Registers.default, &.{});
+    try press(&view, "hd");
+    try expectText(&buffer, "");
+    try expectRegister(&registers, Registers.default, &.{"a"});
+    // The register keeps its copy: the text is gone, and pastes back.
+    try press(&view, "p");
+    try expectText(&buffer, "a");
+    // A count before `"` carries over.
+    try press(&view, "3\"ap");
+    try expectText(&buffer, "aaaa");
+}
+
+test "View yanks with c and leaves select mode" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "ab", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    defer view.deinit();
+
+    try press(&view, "cx<esc>");
+    try expectText(&buffer, "xb");
+    try expectRegister(&registers, Registers.default, &.{"a"});
+    try press(&view, "<A-c>y<esc>");
+    try expectText(&buffer, "xy");
+    try expectRegister(&registers, Registers.default, &.{"a"});
+    // The cursor is past the end; back onto "y".
+    try press(&view, "hvy");
+    try std.testing.expectEqual(Mode.normal, view.mode);
+    try press(&view, "vp");
+    try std.testing.expectEqual(Mode.normal, view.mode);
+    try expectText(&buffer, "xyy");
+}
+
+test "View pastes at its selections while another set follows" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "ab cd", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var user = try View.init(&buffer, .{ .anchor = 4, .head = 5 }, &keymap.default, &registers);
+    defer user.deinit();
+    var agent = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+    defer agent.deinit();
+    try buffer.addSelection(agent.selections, .{ .anchor = 3, .head = 4 });
+
+    try press(&agent, "yP");
+    try expectText(&buffer, "aab ccd");
+    try expectSelections(&user, &.{.{ .anchor = 6, .head = 7 }});
+    try press(&agent, "u");
+    try expectText(&buffer, "ab cd");
+    try expectSelections(&user, &.{.{ .anchor = 4, .head = 5 }});
+}
+
+test "View keeps a register when a yank fails" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn yankTwice(gpa: std.mem.Allocator) !void {
+            var buffer = try Buffer.init(std.testing.allocator, "abc def", null);
+            defer buffer.deinit();
+            var registers: Registers = .init(gpa);
+            defer registers.deinit();
+            var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+            defer view.deinit();
+            try press(&view, "wy");
+            press(&view, "wy") catch |err| {
+                try expectRegister(&registers, Registers.default, &.{"abc "});
+                return err;
+            };
+            try expectRegister(&registers, Registers.default, &.{"def"});
+        }
+    }.yankTwice, .{});
 }

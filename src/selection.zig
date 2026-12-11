@@ -256,8 +256,12 @@ fn charBefore(doc: *const Document, offset: ByteOffset) ?u21 {
     return if (offset > 0) doc.charAt(previousOf(doc, offset)) catch unreachable else null;
 }
 
+/// By start, then by end, so that which selection a cursor merges into
+/// doesn't depend on the order selections had.
 fn startsBefore(_: void, a: Selection, b: Selection) bool {
-    return a.range().start < b.range().start;
+    const x = a.range();
+    const y = b.range();
+    return x.start < y.start or (x.start == y.start and x.end < y.end);
 }
 
 fn nextOf(doc: *const Document, offset: ByteOffset) ByteOffset {
@@ -344,8 +348,9 @@ pub const Selections = struct {
     }
 
     /// Sort `items` by start, keeping the primary. A selection equal to the
-    /// primary may stand in for it; equal selections merge anyway.
-    fn sortByStart(self: *Selections) void {
+    /// primary may stand in for it; equal selections merge anyway. Takes
+    /// time linear in selections already sorted.
+    pub fn sortByStart(self: *Selections) void {
         const items = self.items.items;
         const primary = items[self.primary];
         std.sort.pdq(Selection, items, {}, startsBefore);
@@ -858,4 +863,16 @@ test "Selections sort what a word motion moves past a selection at the end" {
     try selections.add(gpa, &doc, .{ .anchor = 1, .head = 5 });
     selections.move(&doc, .{ .next_word_start = 2 }, false);
     try expectSelections(selections, &.{.{ .anchor = 1, .head = 5 }}, 0);
+}
+
+test "Selections sort by start, then by end" {
+    const gpa = std.testing.allocator;
+    var selections: Selections = .{ .items = .empty, .primary = 2 };
+    defer selections.deinit(gpa);
+    try selections.items.appendSlice(gpa, &.{ .{ .anchor = 2, .head = 14 }, .{ .anchor = 0, .head = 2 }, .point(2) });
+    selections.sortByStart();
+    // The cursor comes first among those starting at 2, so it merges into
+    // the selection it touches the end of, whatever order they had.
+    try std.testing.expectEqualSlices(Selection, &.{ .{ .anchor = 0, .head = 2 }, .point(2), .{ .anchor = 2, .head = 14 } }, selections.items.items);
+    try std.testing.expectEqual(1, selections.primary);
 }

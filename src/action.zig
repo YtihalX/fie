@@ -13,7 +13,22 @@ pub const Action = union(enum) {
     selections: SelectionTransform,
     /// The view.
     view: ViewAction,
+    /// The register the view chose, `"` by default: yank fills it from the
+    /// view's selections, and paste and replace edit the buffer there with
+    /// its values.
+    registers: RegisterAction,
 };
+
+pub const RegisterAction = union(enum) {
+    /// Copy each selection's text into the register, one value each.
+    yank,
+    /// Insert the register's values after or before the selections.
+    paste: Paste,
+    /// Replace each non-empty selection's text with the register's values.
+    replace,
+};
+
+pub const Paste = enum { after, before };
 
 pub const BufferAction = union(enum) {
     edit: TextTransform,
@@ -25,4 +40,7 @@ pub const ViewAction = union(enum) {
     enter_mode: Mode,
     /// In insert mode, end the undo step and start another.
     checkpoint,
+    /// Take the next key's character as the register for the next key's
+    /// actions.
+    await_register,
 };
