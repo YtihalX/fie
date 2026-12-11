@@ -14,6 +14,7 @@ const SelectionSetId = buffer_module.SelectionSetId;
 const selection = @import("selection.zig");
 const Selection = selection.Selection;
 const Selections = selection.Selections;
+const Motion = selection.Motion;
 
 pub const Mode = enum { normal, insert, select };
 
@@ -89,8 +90,9 @@ pub const View = struct {
         }
     }
 
-    /// Carry out `action`. Moves by a number of characters multiply by
-    /// `count`, and undo and redo repeat; other actions ignore it.
+    /// Carry out `action`. Moves by characters or words and line selection
+    /// multiply by `count`, and undo and redo repeat; other actions ignore
+    /// it.
     pub fn perform(self: *View, act: Action, count: ?usize) !void {
         const times = count orelse 1;
         switch (act) {
@@ -106,11 +108,20 @@ pub const View = struct {
                 },
             },
             .selections => |selection_transform| self.buffer.select(self.selections, switch (selection_transform) {
-                .move => |m| .{ .move = .{ .motion = switch (m.motion) {
-                    .left => |n| .{ .left = n *| times },
-                    .right => |n| .{ .right = n *| times },
-                    else => m.motion,
-                }, .extend = m.extend } },
+                .move => |m| .{
+                    .move = .{
+                        .motion = switch (m.motion) {
+                            // Every motion that takes a count takes it as `usize`.
+                            inline else => |n, tag| if (@TypeOf(n) == usize)
+                                @unionInit(Motion, @tagName(tag), n *| times)
+                            else
+                                m.motion,
+                        },
+                        .extend = m.extend,
+                    },
+                },
+                .select_lines => |n| .{ .select_lines = n *| times },
+                else => selection_transform,
             }),
             .view => |view_action| switch (view_action) {
                 .enter_mode => |mode| self.enterMode(mode),
@@ -137,8 +148,8 @@ pub const View = struct {
 };
 
 /// Press keys written as text: characters stand for themselves, and
-/// `<esc>`, `<ret>`, `<bs>`, `<tab>`, `<left>`, `<right>`, `<home>`, `<end>`
-/// and `<C-x>` for the other keys.
+/// `<esc>`, `<ret>`, `<bs>`, `<tab>`, `<left>`, `<right>`, `<home>`, `<end>`,
+/// `<C-x>` and `<A-x>` for the other keys.
 fn press(view: *View, keys: []const u8) !void {
     var index: usize = 0;
     while (index < keys.len) {
@@ -148,6 +159,8 @@ fn press(view: *View, keys: []const u8) !void {
             index = close + 1;
             const key: Key = if (std.mem.startsWith(u8, name, "C-"))
                 .ctrlChar(name[2])
+            else if (std.mem.startsWith(u8, name, "A-"))
+                .altChar(name[2])
             else if (std.mem.eql(u8, name, "esc"))
                 .{ .code = .escape }
             else if (std.mem.eql(u8, name, "ret"))
@@ -371,4 +384,42 @@ test "View splits an insert session where another set edits" {
     try expectText(&buffer, "abx-");
     try press(&view, "u");
     try expectText(&buffer, "x-");
+}
+
+test "View selects words and lines" {
+    const gpa = std.testing.allocator;
+    // Spaces at 3 and 7, LF at 13.
+    var buffer = try Buffer.init(gpa, "one two three\nfour", null);
+    defer buffer.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default);
+    defer view.deinit();
+
+    try press(&view, "w");
+    try expectSelections(&view, &.{.{ .anchor = 0, .head = 4 }});
+    try press(&view, "<esc>gh2w");
+    try expectSelections(&view, &.{.{ .anchor = 4, .head = 8 }});
+    try press(&view, "<A-;>");
+    try expectSelections(&view, &.{.{ .anchor = 8, .head = 4 }});
+    try press(&view, ";");
+    try expectSelections(&view, &.{.{ .anchor = 4, .head = 5 }});
+    // Select mode extends by words.
+    try press(&view, "vww<esc>");
+    try expectSelections(&view, &.{.{ .anchor = 4, .head = 13 }});
+    try press(&view, "xd");
+    try expectText(&buffer, "four");
+    try press(&view, "%d");
+    try expectText(&buffer, "");
+    try expectSelections(&view, &.{.point(0)});
+}
+
+test "View multiplies line selection by a count" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "a\nb\nc", null);
+    defer buffer.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default);
+    defer view.deinit();
+    try press(&view, "2x");
+    try expectSelections(&view, &.{.{ .anchor = 0, .head = 4 }});
+    try press(&view, "x");
+    try expectSelections(&view, &.{.{ .anchor = 0, .head = 5 }});
 }

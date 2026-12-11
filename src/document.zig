@@ -27,6 +27,24 @@ pub const Change = struct {
     version: u64,
 };
 
+/// What a character counts as when motions look for words.
+pub const CharClass = enum { line_break, whitespace, word, punctuation, other };
+
+/// The class of `c`. LF breaks a line; space, tab, CR, VT and FF are
+/// whitespace; ASCII letters, digits and `_` are word characters, and so is
+/// every code point outside ASCII for now; the rest of printable ASCII is
+/// punctuation; other ASCII control characters are a class of their own.
+pub fn classOf(c: u21) CharClass {
+    return switch (c) {
+        '\n' => .line_break,
+        ' ', '\t', '\r', 0x0b, 0x0c => .whitespace,
+        'a'...'z', 'A'...'Z', '0'...'9', '_' => .word,
+        '!'...'/', ':'...'@', '['...'^', '`', '{'...'~' => .punctuation,
+        0x80...0x10ffff => .word,
+        else => .other,
+    };
+}
+
 pub const Document = struct {
     /// Edit through `Document` so the text stays valid UTF-8 and `version`
     /// and `dirty` stay in step with it.
@@ -176,6 +194,17 @@ pub const Document = struct {
             if (byte != ' ' and byte != '\t') return at;
         }
         return null;
+    }
+
+    /// The code point at `offset`, which must be a code-point boundary
+    /// before the end of the text.
+    pub fn charAt(self: *const Document, offset: ByteOffset) error{InvalidOffset}!u21 {
+        if (offset >= self.len() or !self.isBoundary(offset)) return error.InvalidOffset;
+        // The text is valid UTF-8, so the sequence is whole and decodes.
+        const length = std.unicode.utf8ByteSequenceLength(self.rope.byteAt(offset)) catch unreachable;
+        var bytes: [4]u8 = undefined;
+        self.rope.copyRange(offset, bytes[0..length]);
+        return std.unicode.utf8Decode(bytes[0..length]) catch unreachable;
     }
 
     fn checkRange(self: *const Document, range: Range) error{InvalidRange}!void {
@@ -382,4 +411,21 @@ test "Document finds the line around an offset" {
     var empty = try Document.init("", std.testing.allocator);
     defer empty.deinit();
     try std.testing.expectEqual(Range{ .start = 0, .end = 0 }, try empty.lineAt(0));
+}
+
+test "Document reads code points and classes" {
+    var doc = try Document.init("aé日", std.testing.allocator);
+    defer doc.deinit();
+    try std.testing.expectEqual('a', try doc.charAt(0));
+    try std.testing.expectEqual('é', try doc.charAt(1));
+    try std.testing.expectEqual('日', try doc.charAt(3));
+    // Inside "é", and the end of the text.
+    try std.testing.expectError(error.InvalidOffset, doc.charAt(2));
+    try std.testing.expectError(error.InvalidOffset, doc.charAt(6));
+
+    try std.testing.expectEqual(CharClass.line_break, classOf('\n'));
+    for ([_]u21{ ' ', '\t', '\r', 0x0b, 0x0c }) |c| try std.testing.expectEqual(CharClass.whitespace, classOf(c));
+    for ([_]u21{ 'a', 'Z', '0', '9', '_', 'é', '日' }) |c| try std.testing.expectEqual(CharClass.word, classOf(c));
+    for ([_]u21{ '!', '/', ':', '@', '[', '^', '`', '{', '~', '$', '+' }) |c| try std.testing.expectEqual(CharClass.punctuation, classOf(c));
+    for ([_]u21{ 0x00, 0x1f, 0x7f }) |c| try std.testing.expectEqual(CharClass.other, classOf(c));
 }

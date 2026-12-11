@@ -91,6 +91,11 @@ The implementation and tests live together in
   around an offset without its LF, and `firstNonBlank` its first byte that
   isn't a space or tab. They return `InvalidOffset` for an offset inside a
   code point or past the end.
+- **Characters have classes for word motions.** `charAt` reads the code
+  point at a boundary. `classOf` sorts code points into line break (LF),
+  whitespace (space, tab, CR, VT, FF), word (ASCII letters, digits and `_`,
+  and for now every code point outside ASCII), punctuation (the rest of
+  printable ASCII), and other (the remaining ASCII control characters).
 - **Line breaks are LF; `\r` is an ordinary character.** A file's line
   endings are converted when a `Buffer` opens and saves it (see
   [Current file behavior](#current-file-behavior)). Pasted text and agent
@@ -198,6 +203,21 @@ The implementation and tests live together in
   alone. Without extending, the result is a cursor on the target. Extending
   keeps the anchor's character selected: when the head crosses the anchor,
   the anchor moves to the other side of its character.
+- **Word motions select what they move over,** as Helix's do: to the next
+  word's start, the next word's end, or back to a word's start, a count of
+  times, stopping at either end of the text. A word boundary is where the
+  character class changes; long words treat words and punctuation as one
+  class. A motion skips line breaks first and then starts its selection
+  after them. Extending moves the block cursor to the block cursor of what
+  the motion selected. A selection whose head is already at the end of the
+  text, or for a backward motion at its start, stays put while another may
+  move past it, so selections are sorted again after a motion, then merged.
+- **Other selection transforms.** Selecting lines takes the whole lines a
+  selection touches, line breaks included, pointing forward, and adds the
+  next line when it already holds whole lines; a count adds more lines.
+  Collapsing makes each selection a cursor on its block cursor's
+  character, flipping swaps anchor and head, and selecting all leaves one
+  selection over the whole text.
 
 ## Current editing behavior
 
@@ -344,8 +364,8 @@ the keys are in [src/keymap.zig](src/keymap.zig) and actions in
   fie can do so far.
 - **Counts follow Helix.** In normal and select mode a digit that isn't
   bound adds to a count, and `0` only continues one. Each action decides
-  what a count means: moves by characters multiply by it, undo and redo
-  repeat, other actions ignore it.
+  what a count means: moves by characters or words and line selection
+  multiply by it, undo and redo repeat, other actions ignore it.
 - **Unbound keys.** In insert mode, an unbound character without Ctrl or
   Alt is typed. Any other unbound key cancels a count or prefix and does
   nothing else.

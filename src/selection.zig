@@ -51,8 +51,21 @@ pub const Selection = struct {
         return .{ .anchor = anchor, .head = target };
     }
 
-    /// Move the block cursor by `motion`; see `putCursor` for `extend`.
+    /// Move the block cursor by `motion`; see `putCursor` for `extend`. A
+    /// word motion without `extend` selects what it moved over; with
+    /// `extend`, the block cursor goes to that selection's block cursor.
     pub fn move(self: Selection, doc: *const Document, motion: Motion, extend: bool) Selection {
+        const word: ?Selection = switch (motion) {
+            .next_word_start => |count| wordMove(doc, self, .next_start, false, count),
+            .next_word_end => |count| wordMove(doc, self, .next_end, false, count),
+            .previous_word_start => |count| wordMove(doc, self, .previous_start, false, count),
+            .next_long_word_start => |count| wordMove(doc, self, .next_start, true, count),
+            .next_long_word_end => |count| wordMove(doc, self, .next_end, true, count),
+            .previous_long_word_start => |count| wordMove(doc, self, .previous_start, true, count),
+            else => null,
+        };
+        if (word) |moved| return if (extend) self.putCursor(doc, moved.cursor(doc), true) else moved;
+
         // Selections hold valid offsets, so the document lookups can't fail.
         const from = self.cursor(doc);
         const target = switch (motion) {
@@ -79,8 +92,28 @@ pub const Selection = struct {
                 break :target @max(line.start, previousOf(doc, line.end));
             },
             .first_non_blank => (doc.firstNonBlank(from) catch unreachable) orelse return self,
+            else => unreachable,
         };
         return self.putCursor(doc, target, extend);
+    }
+
+    /// The whole lines `self` touches, line breaks included, pointing
+    /// forward. When `self` already holds exactly those lines, `count` more
+    /// follow; otherwise `count - 1` more. Stops at the end of the text.
+    pub fn selectLines(self: Selection, doc: *const Document, count: usize) Selection {
+        const selected = self.range();
+        // The line of the last selected character.
+        const last = if (self.isEmpty()) selected.start else previousOf(doc, selected.end);
+        const start = (doc.lineAt(selected.start) catch unreachable).start;
+        var end = lineEnd(doc, last);
+        var more = if (selected.start == start and selected.end == end) count else count -| 1;
+        while (more > 0 and end < doc.len()) : (more -= 1) end = lineEnd(doc, end);
+        return .{ .anchor = start, .head = end };
+    }
+
+    /// The other way round: anchor and head swap.
+    pub fn flip(self: Selection) Selection {
+        return .{ .anchor = self.head, .head = self.anchor };
     }
 
     /// The selection after `change`, an edit it didn't make. An offset in
@@ -114,14 +147,118 @@ pub const Selection = struct {
 /// characters, across line breaks, and stop at the start and end of the
 /// text. `line_end` goes to the line's last character, or to its line break
 /// when the line is empty. `first_non_blank` skips spaces and tabs, and
-/// leaves the selection alone on a blank line.
+/// leaves the selection alone on a blank line. The word motions repeat a
+/// count of times and stop early at either end of the text; see
+/// `wordStep`. A long word runs words and punctuation together.
 pub const Motion = union(enum) {
     left: usize,
     right: usize,
     line_start,
     line_end,
     first_non_blank,
+    next_word_start: usize,
+    next_word_end: usize,
+    previous_word_start: usize,
+    next_long_word_start: usize,
+    next_long_word_end: usize,
+    previous_long_word_start: usize,
 };
+
+/// The offset after the line break of the line holding `offset`, or the end
+/// of the text on the last line.
+fn lineEnd(doc: *const Document, offset: ByteOffset) ByteOffset {
+    const line = doc.lineAt(offset) catch unreachable;
+    return if (line.end < doc.len()) line.end + 1 else doc.len();
+}
+
+const WordTarget = enum { next_start, next_end, previous_start };
+
+/// A word motion `count` times, as Helix's `word_move`: start from the block
+/// cursor's character, pointing the way the motion goes, and step until a
+/// step changes nothing.
+fn wordMove(doc: *const Document, from: Selection, target: WordTarget, long: bool, count: usize) Selection {
+    const backward = target == .previous_start;
+    if (if (backward) from.head == 0 else from.head == doc.len()) return from;
+    var moved: Selection = if (backward)
+        (if (from.anchor < from.head)
+            .{ .anchor = from.head, .head = previousOf(doc, from.head) }
+        else
+            .{ .anchor = nextOf(doc, from.head), .head = from.head })
+    else if (from.anchor < from.head)
+        .{ .anchor = previousOf(doc, from.head), .head = from.head }
+    else
+        .{ .anchor = from.head, .head = nextOf(doc, from.head) };
+    for (0..count) |_| {
+        const next = wordStep(doc, moved, target, long);
+        if (std.meta.eql(next, moved)) break;
+        moved = next;
+    }
+    return moved;
+}
+
+/// One word step, as Helix's `range_to_target`: move the head over any line
+/// breaks, and start the selection after them if it passed one; then move
+/// it on to the next place `target` is reached. Reaching it before moving
+/// starts the selection there instead.
+fn wordStep(doc: *const Document, origin: Selection, target: WordTarget, long: bool) Selection {
+    const backward = target == .previous_start;
+    var anchor = origin.anchor;
+    var head = origin.head;
+    // The character the head last moved over, and the one it moves over next.
+    var passed = if (backward) charAfter(doc, head) else charBefore(doc, head);
+    while (if (backward) charBefore(doc, head) else charAfter(doc, head)) |c| {
+        if (c != '\n') break;
+        passed = c;
+        head = if (backward) previousOf(doc, head) else nextOf(doc, head);
+    }
+    if (passed) |c| {
+        if (c == '\n') anchor = head;
+    }
+    const head_start = head;
+    while (if (backward) charBefore(doc, head) else charAfter(doc, head)) |next| {
+        const reached = if (passed) |c| isTarget(target, long, c, next) else true;
+        if (reached) {
+            if (head != head_start) break;
+            anchor = head;
+        }
+        passed = next;
+        head = if (backward) previousOf(doc, head) else nextOf(doc, head);
+    }
+    return .{ .anchor = anchor, .head = head };
+}
+
+/// Whether a word motion stops between `passed` and `next`: where their
+/// classes differ, before what isn't whitespace for a next start, and after
+/// what isn't for an end or a previous start; a line break always counts.
+fn isTarget(target: WordTarget, long: bool, passed: u21, next: u21) bool {
+    const a = document.classOf(passed);
+    const b = document.classOf(next);
+    const boundary = a != b and !(long and isWordOrPunctuation(a) and isWordOrPunctuation(b));
+    return boundary and switch (target) {
+        .next_start => b == .line_break or !isSpace(b),
+        .next_end, .previous_start => !isSpace(a) or b == .line_break,
+    };
+}
+
+fn isSpace(class: document.CharClass) bool {
+    return class == .whitespace or class == .line_break;
+}
+
+fn isWordOrPunctuation(class: document.CharClass) bool {
+    return class == .word or class == .punctuation;
+}
+
+fn charAfter(doc: *const Document, offset: ByteOffset) ?u21 {
+    return if (offset < doc.len()) doc.charAt(offset) catch unreachable else null;
+}
+
+fn charBefore(doc: *const Document, offset: ByteOffset) ?u21 {
+    return if (offset > 0) doc.charAt(previousOf(doc, offset)) catch unreachable else null;
+}
+
+fn startsBefore(_: void, a: Selection, b: Selection) bool {
+    return a.range().start < b.range().start;
+}
 
 fn nextOf(doc: *const Document, offset: ByteOffset) ByteOffset {
     return doc.nextBoundary(offset) catch unreachable;
@@ -197,9 +334,24 @@ pub const Selections = struct {
 
     /// Move every selection by `motion` and merge the ones that meet.
     pub fn move(self: *Selections, doc: *const Document, motion: Motion, extend: bool) void {
-        // Targets follow the order of the cursors, so starts stay in order.
         for (self.items.items) |*selection| selection.* = selection.move(doc, motion, extend);
+        // Left, right and line motions keep starts in order. A word motion
+        // leaves a selection whose head is already at the end of the text,
+        // or for a backward motion at its start, where it is, and can move
+        // another selection past it, so sort.
+        self.sortByStart();
         self.widenAndMerge(doc);
+    }
+
+    /// Sort `items` by start, keeping the primary. A selection equal to the
+    /// primary may stand in for it; equal selections merge anyway.
+    fn sortByStart(self: *Selections) void {
+        const items = self.items.items;
+        const primary = items[self.primary];
+        std.sort.pdq(Selection, items, {}, startsBefore);
+        self.primary = for (items, 0..) |selection, index| {
+            if (std.meta.eql(selection, primary)) break index;
+        } else unreachable;
     }
 
     /// Widen empty selections, then merge, so the rules above hold again
@@ -595,4 +747,115 @@ test "Selections merge overlapping selections when added" {
     defer touching.deinit(gpa);
     try touching.add(gpa, &doc, .{ .anchor = 0, .head = 3 });
     try expectSelections(touching, &.{ .{ .anchor = 0, .head = 3 }, .{ .anchor = 3, .head = 5 } }, 0);
+}
+
+fn expectMoves(doc: *const Document, from: Selection, motion: Motion, expected: []const Selection) !void {
+    var at = from;
+    for (expected) |next| {
+        at = at.move(doc, motion, false);
+        try std.testing.expectEqual(next, at);
+    }
+}
+
+test "Selection moves by words" {
+    // 'f' 0, '.' 3, 'b' 4, spaces at 7 and 8, 'b' 9, LF at 12, 'q' 13, end 16.
+    var doc = try Document.init("foo.bar  baz\nqux", std.testing.allocator);
+    defer doc.deinit();
+    const on_f: Selection = .{ .anchor = 0, .head = 1 };
+
+    // `w` selects up to the next word's start; a run of punctuation is a
+    // word of its own, and the selection starts after a line break it
+    // passes. At the end of the text it stops.
+    try expectMoves(&doc, on_f, .{ .next_word_start = 1 }, &.{
+        .{ .anchor = 0, .head = 3 },  .{ .anchor = 3, .head = 4 },   .{ .anchor = 4, .head = 9 },
+        .{ .anchor = 9, .head = 12 }, .{ .anchor = 13, .head = 16 }, .{ .anchor = 13, .head = 16 },
+    });
+    // A count takes that many steps.
+    try std.testing.expectEqual(Selection{ .anchor = 4, .head = 9 }, on_f.move(&doc, .{ .next_word_start = 3 }, false));
+    // `e` selects to a word's end, taking any whitespace before the word.
+    try expectMoves(&doc, on_f, .{ .next_word_end = 1 }, &.{
+        .{ .anchor = 0, .head = 3 },  .{ .anchor = 3, .head = 4 },   .{ .anchor = 4, .head = 7 },
+        .{ .anchor = 7, .head = 12 }, .{ .anchor = 13, .head = 16 },
+    });
+    // `b` selects back to a word's start, backward, across a line break.
+    try expectMoves(&doc, .{ .anchor = 13, .head = 14 }, .{ .previous_word_start = 1 }, &.{
+        .{ .anchor = 12, .head = 9 }, .{ .anchor = 9, .head = 4 },
+    });
+    // Long words run words and punctuation together.
+    try std.testing.expectEqual(Selection{ .anchor = 0, .head = 9 }, on_f.move(&doc, .{ .next_long_word_start = 1 }, false));
+    try std.testing.expectEqual(Selection{ .anchor = 0, .head = 7 }, on_f.move(&doc, .{ .next_long_word_end = 1 }, false));
+    try std.testing.expectEqual(Selection{ .anchor = 9, .head = 0 }, (Selection{ .anchor = 12, .head = 9 }).move(&doc, .{ .previous_long_word_start = 1 }, false));
+}
+
+test "Selection classes characters outside ASCII as word characters" {
+    var cjk = try Document.init("日本語 ok", std.testing.allocator);
+    defer cjk.deinit();
+    try std.testing.expectEqual(Selection{ .anchor = 0, .head = 10 }, (Selection{ .anchor = 0, .head = 3 }).move(&cjk, .{ .next_word_start = 1 }, false));
+    // "é" is a word and "-" punctuation, so they meet at a boundary.
+    var accent = try Document.init("é-x", std.testing.allocator);
+    defer accent.deinit();
+    try std.testing.expectEqual(Selection{ .anchor = 2, .head = 3 }, (Selection{ .anchor = 0, .head = 2 }).move(&accent, .{ .next_word_start = 1 }, false));
+    // CR is whitespace before the line break, not part of it.
+    var crlf = try Document.init("a\r\nb", std.testing.allocator);
+    defer crlf.deinit();
+    try expectMoves(&crlf, .{ .anchor = 0, .head = 1 }, .{ .next_word_start = 1 }, &.{
+        .{ .anchor = 0, .head = 2 }, .{ .anchor = 3, .head = 4 },
+    });
+}
+
+test "Selection extends by words keeping the anchor's character" {
+    var doc = try Document.init("foo.bar  baz", std.testing.allocator);
+    defer doc.deinit();
+    const once = (Selection{ .anchor = 0, .head = 1 }).move(&doc, .{ .next_word_start = 1 }, true);
+    try std.testing.expectEqual(Selection{ .anchor = 0, .head = 3 }, once);
+    try std.testing.expectEqual(Selection{ .anchor = 0, .head = 4 }, once.move(&doc, .{ .next_word_start = 1 }, true));
+    // Extending back from "b" over "." crosses the anchor and keeps "b".
+    try std.testing.expectEqual(Selection{ .anchor = 5, .head = 3 }, (Selection{ .anchor = 4, .head = 5 }).move(&doc, .{ .previous_word_start = 1 }, true));
+}
+
+test "Selection selects whole lines" {
+    // LFs at 2 and 5; the last line has none.
+    var doc = try Document.init("ab\ncd\nef", std.testing.allocator);
+    defer doc.deinit();
+    const line = (Selection{ .anchor = 4, .head = 5 }).selectLines(&doc, 1);
+    try std.testing.expectEqual(Selection{ .anchor = 3, .head = 6 }, line);
+    // Whole lines already selected: the next line joins, until the end.
+    const two = line.selectLines(&doc, 1);
+    try std.testing.expectEqual(Selection{ .anchor = 3, .head = 8 }, two);
+    try std.testing.expectEqual(two, two.selectLines(&doc, 1));
+    // A count adds lines; a backward selection becomes forward lines.
+    try std.testing.expectEqual(Selection{ .anchor = 0, .head = 6 }, (Selection{ .anchor = 0, .head = 1 }).selectLines(&doc, 2));
+    try std.testing.expectEqual(Selection{ .anchor = 0, .head = 6 }, (Selection{ .anchor = 4, .head = 1 }).selectLines(&doc, 1));
+
+    // After a final LF, the empty selection at the end stays put.
+    var ending = try Document.init("a\n", std.testing.allocator);
+    defer ending.deinit();
+    try std.testing.expectEqual(Selection.point(2), Selection.point(2).selectLines(&ending, 1));
+    var empty = try Document.init("", std.testing.allocator);
+    defer empty.deinit();
+    try std.testing.expectEqual(Selection.point(0), Selection.point(0).selectLines(&empty, 1));
+}
+
+test "Selections merge cursors a word motion brings together" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.init("foo bar", gpa);
+    defer doc.deinit();
+    var selections = try Selections.init(gpa, &doc, .{ .anchor = 0, .head = 1 });
+    defer selections.deinit(gpa);
+    try selections.add(gpa, &doc, .{ .anchor = 1, .head = 2 });
+    selections.move(&doc, .{ .next_word_start = 1 }, false);
+    try expectSelections(selections, &.{.{ .anchor = 0, .head = 4 }}, 0);
+}
+
+test "Selections sort what a word motion moves past a selection at the end" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.init("a b c", gpa);
+    defer doc.deinit();
+    // "a", and " b c" up to the end of the text, which a forward motion
+    // leaves alone; `2w` from "a" selects "b ", past its start.
+    var selections = try Selections.init(gpa, &doc, .{ .anchor = 0, .head = 1 });
+    defer selections.deinit(gpa);
+    try selections.add(gpa, &doc, .{ .anchor = 1, .head = 5 });
+    selections.move(&doc, .{ .next_word_start = 2 }, false);
+    try expectSelections(selections, &.{.{ .anchor = 1, .head = 5 }}, 0);
 }

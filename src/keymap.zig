@@ -3,6 +3,7 @@ const Key = @import("key.zig").Key;
 const action = @import("action.zig");
 const Action = action.Action;
 const TextTransform = @import("transform.zig").TextTransform;
+const SelectionTransform = @import("transform.zig").SelectionTransform;
 const Mode = @import("view.zig").Mode;
 const Motion = @import("selection.zig").Motion;
 
@@ -49,6 +50,10 @@ fn move(comptime motion: Motion, comptime extend: bool) []const Action {
     return &.{.{ .selections = .{ .move = .{ .motion = motion, .extend = extend } } }};
 }
 
+fn select(comptime selection_transform: SelectionTransform) []const Action {
+    return &.{.{ .selections = selection_transform }};
+}
+
 fn enter(comptime mode: Mode) Action {
     return .{ .view = .{ .enter_mode = mode } };
 }
@@ -77,6 +82,12 @@ fn motions(comptime extend: bool) []const Binding {
             bind(.char('l'), move(.line_end, extend)),
             bind(.char('s'), move(.first_non_blank, extend)),
         } } },
+        bind(.char('w'), move(.{ .next_word_start = 1 }, extend)),
+        bind(.char('b'), move(.{ .previous_word_start = 1 }, extend)),
+        bind(.char('e'), move(.{ .next_word_end = 1 }, extend)),
+        bind(.char('W'), move(.{ .next_long_word_start = 1 }, extend)),
+        bind(.char('B'), move(.{ .previous_long_word_start = 1 }, extend)),
+        bind(.char('E'), move(.{ .next_long_word_end = 1 }, extend)),
     };
 }
 
@@ -87,6 +98,10 @@ const shared: []const Binding = &.{
     bind(.char('i'), &.{enter(.insert)}),
     bind(.char('u'), &.{.{ .buffer = .undo }}),
     bind(.char('U'), &.{.{ .buffer = .redo }}),
+    bind(.char('x'), select(.{ .select_lines = 1 })),
+    bind(.char(';'), select(.collapse)),
+    bind(.altChar(';'), select(.flip)),
+    bind(.char('%'), select(.select_all)),
 };
 
 /// Helix's keys for what fie can do so far. In insert mode, characters the

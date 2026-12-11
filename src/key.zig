@@ -30,6 +30,10 @@ pub const Key = struct {
         return .{ .code = .{ .char = c }, .ctrl = true };
     }
 
+    pub fn altChar(c: u21) Key {
+        return .{ .code = .{ .char = c }, .alt = true };
+    }
+
     pub fn eql(a: Key, b: Key) bool {
         return std.meta.eql(a, b);
     }
