@@ -1,0 +1,128 @@
+const std = @import("std");
+const Key = @import("key.zig").Key;
+const action = @import("action.zig");
+const Action = action.Action;
+const TextTransform = @import("transform.zig").TextTransform;
+const Mode = @import("view.zig").Mode;
+const Motion = @import("selection.zig").Motion;
+
+/// One key in a table: either actions to perform, in order, or a nested
+/// table that waits for the next key.
+pub const Binding = struct {
+    key: Key,
+    then: Then,
+
+    pub const Then = union(enum) {
+        actions: []const Action,
+        table: []const Binding,
+    };
+};
+
+/// One table of bindings per mode.
+pub const Keymap = struct {
+    normal: []const Binding,
+    insert: []const Binding,
+    select: []const Binding,
+
+    pub fn table(self: *const Keymap, mode: Mode) []const Binding {
+        return switch (mode) {
+            .normal => self.normal,
+            .insert => self.insert,
+            .select => self.select,
+        };
+    }
+};
+
+/// The binding of `key` in `bindings`, if any.
+pub fn lookup(bindings: []const Binding, key: Key) ?Binding.Then {
+    for (bindings) |binding| {
+        if (binding.key.eql(key)) return binding.then;
+    }
+    return null;
+}
+
+fn bind(key: Key, actions: []const Action) Binding {
+    return .{ .key = key, .then = .{ .actions = actions } };
+}
+
+fn move(comptime motion: Motion, comptime extend: bool) []const Action {
+    return &.{.{ .selections = .{ .move = .{ .motion = motion, .extend = extend } } }};
+}
+
+fn enter(comptime mode: Mode) Action {
+    return .{ .view = .{ .enter_mode = mode } };
+}
+
+fn edit(comptime text_transform: TextTransform) Action {
+    return .{ .buffer = .{ .edit = text_transform } };
+}
+
+const left: Key = .{ .code = .left };
+const right: Key = .{ .code = .right };
+const home: Key = .{ .code = .home };
+const end: Key = .{ .code = .end };
+const escape: Key = .{ .code = .escape };
+
+/// The motions of normal and select mode; select mode extends.
+fn motions(comptime extend: bool) []const Binding {
+    return &.{
+        bind(.char('h'), move(.{ .left = 1 }, extend)),
+        bind(left, move(.{ .left = 1 }, extend)),
+        bind(.char('l'), move(.{ .right = 1 }, extend)),
+        bind(right, move(.{ .right = 1 }, extend)),
+        bind(home, move(.line_start, extend)),
+        bind(end, move(.line_end, extend)),
+        .{ .key = .char('g'), .then = .{ .table = &.{
+            bind(.char('h'), move(.line_start, extend)),
+            bind(.char('l'), move(.line_end, extend)),
+            bind(.char('s'), move(.first_non_blank, extend)),
+        } } },
+    };
+}
+
+/// Bindings normal and select mode share.
+const shared: []const Binding = &.{
+    // Entering insert first opens the undo step the deletion then joins.
+    bind(.char('c'), &.{ enter(.insert), edit(.delete) }),
+    bind(.char('i'), &.{enter(.insert)}),
+    bind(.char('u'), &.{.{ .buffer = .undo }}),
+    bind(.char('U'), &.{.{ .buffer = .redo }}),
+};
+
+/// Helix's keys for what fie can do so far. In insert mode, characters the
+/// table doesn't bind are typed.
+pub const default: Keymap = .{
+    .normal = motions(false) ++ shared ++ &[_]Binding{
+        bind(.char('d'), &.{edit(.delete)}),
+        bind(.char('v'), &.{enter(.select)}),
+    },
+    .select = motions(true) ++ shared ++ &[_]Binding{
+        bind(.char('d'), &.{ edit(.delete), enter(.normal) }),
+        bind(.char('v'), &.{enter(.normal)}),
+        bind(escape, &.{enter(.normal)}),
+    },
+    .insert = &.{
+        bind(escape, &.{enter(.normal)}),
+        bind(.ctrlChar('s'), &.{.{ .view = .checkpoint }}),
+        bind(.{ .code = .backspace }, &.{edit(.delete_backward)}),
+        bind(.{ .code = .enter }, &.{edit(.insert("\n"))}),
+        bind(.{ .code = .tab }, &.{edit(.insert("\t"))}),
+        bind(left, move(.{ .left = 1 }, false)),
+        bind(right, move(.{ .right = 1 }, false)),
+    },
+};
+
+test "the default keymap binds each key once per table" {
+    const tables = [_][]const Binding{ default.normal, default.select, default.insert };
+    for (tables) |bindings| try expectDistinct(bindings);
+}
+
+fn expectDistinct(bindings: []const Binding) !void {
+    for (bindings, 0..) |a, index| {
+        for (bindings[index + 1 ..]) |b| try std.testing.expect(!a.key.eql(b.key));
+        switch (a.then) {
+            .table => |nested| try expectDistinct(nested),
+            .actions => {},
+        }
+    }
+}

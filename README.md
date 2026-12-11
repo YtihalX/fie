@@ -11,12 +11,20 @@ highlight spans. `Selections` hold a user's or agent's selections over a
 document and follow its edits. Text transforms edit a document at every
 selection and report the changes. A `Buffer` owns a document, its syntax
 tree and its selection sets, passes every edit's changes to all of them,
-keeps an undo history, and opens and saves the document's file.
+keeps an undo history, and opens and saves the document's file. A `View`
+turns keys into actions through a keymap, in a mode, at its own selection
+set in a buffer.
 
 ## Design principle
 
 An editing command either transforms selections or transforms the text
 addressed by those selections.
+
+Above commands, an `Action` is tagged by the target that carries it out: a
+buffer, a selection set, a view, and later a viewport, the editor, a
+workspace, the frontend or an agent session. A text transform is the
+action on a buffer, and a selection transform the action on a selection
+set.
 
 ## Research notes
 
@@ -306,3 +314,28 @@ Line endings live in [src/file.zig](src/file.zig); opening and saving in
   replaced and the link stays; saving through a symlink to a missing file
   fails. The file's owner and any hard links are not kept. A successful
   save marks the document saved.
+
+## Current view behavior
+
+The implementation and tests live together in [src/view.zig](src/view.zig);
+the keys are in [src/keymap.zig](src/keymap.zig) and actions in
+[src/action.zig](src/action.zig).
+
+- **A `View` owns one selection set in a borrowed buffer.** `init` adds the
+  set and `deinit` removes it. Agents use the buffer directly and have no
+  view.
+- **Three modes: normal, insert and select.** Select mode is normal mode
+  whose motions extend. Entering insert mode opens an undo step for the
+  view's selection set and leaving it closes the step, so a typing session
+  undoes at once; `Ctrl-s` in insert mode closes the step and opens another.
+- **Keys go through the current mode's table.** A key is bound either to a
+  list of actions, performed in order until one fails, or to a nested table
+  that waits for the next key, as `g` does. The keys follow Helix's for what
+  fie can do so far.
+- **Counts follow Helix.** In normal and select mode a digit that isn't
+  bound adds to a count, and `0` only continues one. Each action decides
+  what a count means: moves by characters multiply by it, undo and redo
+  repeat, other actions ignore it.
+- **Unbound keys.** In insert mode, an unbound character without Ctrl or
+  Alt is typed. Any other unbound key cancels a count or prefix and does
+  nothing else.
