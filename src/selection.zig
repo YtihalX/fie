@@ -190,10 +190,7 @@ pub const Selections = struct {
         if (changes.len == 0) return;
         for (changes[0 .. changes.len - 1], changes[1..]) |a, b| std.debug.assert(b.version == a.version + 1);
         std.debug.assert(doc.version == changes[changes.len - 1].version);
-        // Mapping keeps starts in order.
-        for (self.items.items) |*selection| {
-            for (changes) |change| selection.* = selection.map(change);
-        }
+        mapSorted(self.items.items, changes);
         self.widenAndMerge(doc);
     }
 
@@ -248,6 +245,108 @@ pub const Selections = struct {
         self.primary = primary;
     }
 };
+
+/// Map `items`, sorted by start with none overlapping, through `changes` in
+/// the order they were made, as mapping each selection through each change
+/// would. Takes time linear in `items` and `changes` for every run of
+/// changes made back to front, as a text transform makes them, or front to
+/// back, as undoing one replays them; a change that starts a new run costs a
+/// pass over `items`. Mapping keeps starts in order.
+pub fn mapSorted(items: []Selection, changes: []const Change) void {
+    var start: usize = 0;
+    while (start < changes.len) {
+        var end = start + 1;
+        const backward = end == changes.len or isBackToFront(changes[start], changes[end]);
+        while (end < changes.len and (if (backward)
+            isBackToFront(changes[end - 1], changes[end])
+        else
+            isFrontToBack(changes[end - 1], changes[end]))) end += 1;
+        if (backward) mapBackToFront(items, changes[start..end]) else mapFrontToBack(items, changes[start..end]);
+        start = end;
+    }
+}
+
+/// Whether `b`, made after `a`, lies at or before `a`'s start, so both are in
+/// the same coordinates.
+fn isBackToFront(a: Change, b: Change) bool {
+    return b.old_end <= a.start;
+}
+
+/// Whether `b`, made after `a`, lies at or after the end of what `a` made.
+fn isFrontToBack(a: Change, b: Change) bool {
+    return b.start >= a.new_end;
+}
+
+fn lengthDifference(change: Change) usize {
+    // Wrapping: offsets plus the sum of these differences are offsets again.
+    return change.new_end -% change.old_end;
+}
+
+fn shifted(selection: Selection, by: usize) Selection {
+    return .{ .anchor = selection.anchor +% by, .head = selection.head +% by };
+}
+
+/// Map through `run`, made back to front: every change is in the original
+/// coordinates, and lies at or before the start of the one made before it.
+/// For each selection, changes after it don't move it, and changes that
+/// overlap it are mapped one by one; every change before it shifts it by its
+/// length difference, except that an empty selection at the end of the
+/// change just before it stays before text inserted there and so moves to
+/// the start of the chain of touching changes that ends there.
+fn mapBackToFront(items: []Selection, run: []const Change) void {
+    // `before` changes, from the front, lie at or before the current
+    // selection's start; `shift` sums their length differences.
+    var before: usize = 0;
+    var shift: usize = 0;
+    // The touching chain ending at the last of them: its start, and the sum
+    // of the length differences before it.
+    var chain_start: ByteOffset = 0;
+    var chain_shift: usize = 0;
+    for (items) |*selection| {
+        const range = selection.range();
+        while (before < run.len) : (before += 1) {
+            const change = run[run.len - 1 - before];
+            if (change.old_end > range.start) break;
+            if (before == 0 or run[run.len - before].old_end != change.start) {
+                chain_start = change.start;
+                chain_shift = shift;
+            }
+            shift +%= lengthDifference(change);
+        }
+        var overlapping = before;
+        while (overlapping < run.len and run[run.len - 1 - overlapping].start < range.end) overlapping += 1;
+        var mapped = selection.*;
+        for (run[run.len - overlapping .. run.len - before]) |change| mapped = mapped.map(change);
+        selection.* = if (mapped.isEmpty() and before > 0 and run[run.len - before].old_end == mapped.head)
+            .point(chain_start +% chain_shift)
+        else
+            shifted(mapped, shift);
+    }
+}
+
+/// Map through `run`, made front to back: every change lies at or after the
+/// end of what the one before it made, in the coordinates it left.
+/// Changes that end before a selection shift it, changes that overlap it are
+/// mapped one by one, and changes after it don't move it.
+fn mapFrontToBack(items: []Selection, run: []const Change) void {
+    // Changes before `next` end before the current selection; `shift` sums
+    // their length differences.
+    var next: usize = 0;
+    var shift: usize = 0;
+    for (items) |*selection| {
+        var mapped = shifted(selection.*, shift);
+        while (next < run.len and run[next].old_end < mapped.range().start) : (next += 1) {
+            const by = lengthDifference(run[next]);
+            shift +%= by;
+            mapped = shifted(mapped, by);
+        }
+        for (run[next..]) |change| {
+            if (change.start >= mapped.range().end) break;
+            mapped = mapped.map(change);
+        }
+        selection.* = mapped;
+    }
+}
 
 fn expectSelections(selections: Selections, expected: []const Selection, primary: usize) !void {
     try std.testing.expectEqualSlices(Selection, expected, selections.items.items);

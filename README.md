@@ -169,6 +169,10 @@ The implementation and tests live together in
   edges, so a block cursor stays on its character. Direction is kept.
   Widening and merging run once, after the last change. The text transform
   that made the edits places its own selections itself.
+- **Mapping takes time linear in selections and changes** for each run of
+  changes made back to front, as a text transform makes them, or front to
+  back, as undoing one replays them. Every change starting a new run costs
+  one more pass over the selections.
 - **`Selections` is a sorted set with a primary.** It holds at least one
   selection, sorted by start. Selections that overlap merge, and so do
   selections that touch when one is empty; non-empty selections that touch
@@ -223,7 +227,8 @@ The implementation and tests live together in
   and the next keystroke lands after it, a selection whose text was
   replaced covers the new text, and a cursor at the end of the text stays
   at the end. Selections then widen and merge as `Selections` requires:
-  neighbouring cursors that delete each other's characters merge.
+  neighbouring cursors that delete each other's characters merge. Placing
+  them takes time linear in selections and edits.
 - **A failed edit keeps what it changed.** When an edit fails, from
   allocation or version overflow, the edits before it stay, the
   transaction holds exactly those, every selection is placed for them, and

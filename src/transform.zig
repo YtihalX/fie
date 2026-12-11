@@ -78,16 +78,19 @@ pub const TextTransform = struct {
         const items = selections.items.items;
         const first = tx.changes.items.len;
 
-        // Selections from `next` on are placed for every edit so far. The
-        // ones before are as they were: every edit so far lies at or after
-        // their addresses, which therefore still hold.
+        // Selections from `next` on are placed, less `shift`, the wrapping
+        // sum of the length differences of the edits so far. The edits made
+        // after a selection's own lie before it and only shift it, so adding
+        // the final sum places it. The selections before `next` are as they
+        // were: every edit so far lies at or after their addresses, which
+        // therefore still hold. Time is linear in selections and edits.
         var next = items.len;
+        var shift: usize = 0;
         defer {
+            for (items[next..]) |*sel| sel.* = .{ .anchor = sel.anchor +% shift, .head = sel.head +% shift };
             // A selection the edits didn't reach follows them all, as
             // anyone else's selection would.
-            for (items[0..next]) |*sel| {
-                for (tx.changes.items[first..]) |change| sel.* = sel.map(change);
-            }
+            selection.mapSorted(items[0..next], tx.changes.items[first..]);
             selections.widenAndMerge(doc);
         }
         var limit: ByteOffset = std.math.maxInt(ByteOffset);
@@ -102,16 +105,23 @@ pub const TextTransform = struct {
                 error.InvalidUtf8, error.InvalidOffset => unreachable,
                 else => |e| return e,
             };
+            // Of the edits made before, the ones that start in the
+            // selection move it; they are the last ones made.
             var placed = own;
-            for (tx.changes.items[first..made]) |change| placed = placed.map(change);
+            var earlier = made;
+            while (earlier > first and tx.changes.items[earlier - 1].start < own.range().end) earlier -= 1;
+            for (tx.changes.items[earlier..made]) |change| placed = placed.map(change);
             if (tx.changes.items.len > made) placed = .{
                 .anchor = keep(placed.anchor, range, self.text.len),
                 .head = keep(placed.head, range, self.text.len),
             };
-            for (items[next..]) |*sel| {
-                for (tx.changes.items[made..]) |change| sel.* = sel.map(change);
-            }
-            items[next - 1] = placed;
+            // A placed selection starts at or after `range.start`, where
+            // every later edit ends, and maps past text inserted at its
+            // start; an empty one lies past it unless no text is inserted.
+            // So later edits only shift it.
+            std.debug.assert(!placed.isEmpty() or placed.head > range.start or self.text.len == 0);
+            for (tx.changes.items[made..]) |change| shift +%= change.new_end -% change.old_end;
+            items[next - 1] = .{ .anchor = placed.anchor -% shift, .head = placed.head -% shift };
             next -= 1;
         }
     }
@@ -341,4 +351,197 @@ test "insert keeps what it typed when allocation fails" {
             return result;
         }
     }.typeEverywhere, .{});
+}
+
+/// `apply` as first written, which maps every placed selection through
+/// every later edit and so takes time quadratic in selections. Tests check
+/// `apply` against it.
+fn applyReference(self: TextTransform, gpa: Allocator, doc: *Document, selections: *Selections, tx: *Transaction) !void {
+    const items = selections.items.items;
+    const first = tx.changes.items.len;
+    var next = items.len;
+    defer {
+        for (items[0..next]) |*sel| {
+            for (tx.changes.items[first..]) |change| sel.* = sel.map(change);
+        }
+        selections.widenAndMerge(doc);
+    }
+    var limit: ByteOffset = std.math.maxInt(ByteOffset);
+    while (next > 0) {
+        const own = items[next - 1];
+        const range = self.address.of(doc, own);
+        std.debug.assert(range.end <= limit);
+        limit = range.start;
+
+        const made = tx.changes.items.len;
+        tx.replace(gpa, doc, range, self.text) catch |err| switch (err) {
+            error.InvalidUtf8, error.InvalidOffset => unreachable,
+            else => |e| return e,
+        };
+        var placed = own;
+        for (tx.changes.items[first..made]) |change| placed = placed.map(change);
+        if (tx.changes.items.len > made) placed = .{
+            .anchor = keep(placed.anchor, range, self.text.len),
+            .head = keep(placed.head, range, self.text.len),
+        };
+        for (items[next..]) |*sel| {
+            for (tx.changes.items[made..]) |change| sel.* = sel.map(change);
+        }
+        items[next - 1] = placed;
+        next -= 1;
+    }
+}
+
+/// Mapping every selection through every change, which `mapSorted` must
+/// agree with.
+fn mapReference(items: []Selection, changes: []const document.Change) void {
+    for (items) |*sel| {
+        for (changes) |change| sel.* = sel.map(change);
+    }
+}
+
+/// Code-point boundaries of `doc`'s text, its end included.
+fn boundaries(gpa: Allocator, doc: *const Document) !std.ArrayList(ByteOffset) {
+    var list: std.ArrayList(ByteOffset) = .empty;
+    errdefer list.deinit(gpa);
+    var offset: ByteOffset = 0;
+    try list.append(gpa, 0);
+    while (offset < doc.len()) {
+        offset = try doc.nextBoundary(offset);
+        try list.append(gpa, offset);
+    }
+    return list;
+}
+
+/// Random selections over a document whose code-point boundaries are
+/// `bounds`: some anywhere, some a run of touching one-character
+/// selections, in either direction.
+fn randomSelections(gpa: Allocator, random: std.Random, doc: *const Document, bounds: []const ByteOffset) !Selections {
+    const pick = struct {
+        fn of(r: std.Random, b: []const ByteOffset) ByteOffset {
+            return b[r.uintLessThan(usize, b.len)];
+        }
+    }.of;
+    var sels = try Selections.init(gpa, doc, .{ .anchor = pick(random, bounds), .head = pick(random, bounds) });
+    errdefer sels.deinit(gpa);
+    for (0..random.uintLessThan(usize, 4)) |_| {
+        try sels.add(gpa, doc, .{ .anchor = pick(random, bounds), .head = pick(random, bounds) });
+    }
+    if (bounds.len > 1 and random.boolean()) {
+        const from = random.uintLessThan(usize, bounds.len - 1);
+        const to = from + 1 + random.uintLessThan(usize, bounds.len - 1 - from);
+        const backward = random.boolean();
+        for (from..to) |index| {
+            const a = bounds[index];
+            const b = bounds[index + 1];
+            try sels.add(gpa, doc, if (backward) .{ .anchor = b, .head = a } else .{ .anchor = a, .head = b });
+        }
+    }
+    return sels;
+}
+
+fn cloneSelections(gpa: Allocator, sels: *const Selections) !Selections {
+    return .{ .items = try sels.items.clone(gpa), .primary = sels.primary };
+}
+
+/// Map copies of `sels` through `changes` with `mapSorted` and with the
+/// reference, and fail unless both agree, before and after merging.
+fn expectMapsAlike(gpa: Allocator, doc: *const Document, sels: *Selections, changes: []const document.Change) !void {
+    var reference = try cloneSelections(gpa, sels);
+    defer reference.deinit(gpa);
+    selection.mapSorted(sels.items.items, changes);
+    mapReference(reference.items.items, changes);
+    try std.testing.expectEqualSlices(Selection, reference.items.items, sels.items.items);
+    sels.widenAndMerge(doc);
+}
+
+fn expectSameText(a: *const Document, b: *const Document) !void {
+    const gpa = std.testing.allocator;
+    const left = try a.slice(.{ .start = 0, .end = a.len() }, gpa);
+    defer gpa.free(left);
+    const right = try b.slice(.{ .start = 0, .end = b.len() }, gpa);
+    defer gpa.free(right);
+    try std.testing.expectEqualStrings(right, left);
+}
+
+test "apply and mapping agree with mapping through every edit" {
+    const gpa = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0xf1e);
+    const random = prng.random();
+    const pieces = [_][]const u8{ "a", "b", "é", "\n", "😀" };
+    const texts = [_][]const u8{ "", "X", "YZ", "é" };
+    for (0..4000) |_| {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(gpa);
+        for (0..random.uintLessThan(usize, 12)) |_| try text.appendSlice(gpa, pieces[random.uintLessThan(usize, pieces.len)]);
+
+        // Both documents fail at the same allocation, if any; resizing in
+        // place always fails, so both allocate alike.
+        var failing: std.testing.FailingAllocator = .init(gpa, .{ .resize_fail_index = 0 });
+        var ref_failing: std.testing.FailingAllocator = .init(gpa, .{ .resize_fail_index = 0 });
+        var doc = try Document.init(text.items, failing.allocator());
+        defer doc.deinit();
+        var ref_doc = try Document.init(text.items, ref_failing.allocator());
+        defer ref_doc.deinit();
+        var bounds = try boundaries(gpa, &doc);
+        defer bounds.deinit(gpa);
+
+        var own = try randomSelections(gpa, random, &doc, bounds.items);
+        defer own.deinit(gpa);
+        var ref_own = try cloneSelections(gpa, &own);
+        defer ref_own.deinit(gpa);
+        var other = try randomSelections(gpa, random, &doc, bounds.items);
+        defer other.deinit(gpa);
+
+        var tx: Transaction = .{};
+        defer tx.deinit(failing.allocator());
+        var ref_tx: Transaction = .{};
+        defer ref_tx.deinit(ref_failing.allocator());
+        // Mapped through both transforms' edits in one call.
+        var both = try cloneSelections(gpa, &other);
+        defer both.deinit(gpa);
+
+        // Two text transforms, the first sometimes failing partway.
+        for (0..2) |round| {
+            const text_transform: TextTransform = .{
+                .address = random.enumValue(TextTransform.Address),
+                .text = texts[random.uintLessThan(usize, texts.len)],
+            };
+            if (round == 0 and random.uintLessThan(usize, 4) == 0) {
+                const fail_after = random.uintLessThan(usize, 6);
+                failing.fail_index = failing.alloc_index + fail_after;
+                ref_failing.fail_index = ref_failing.alloc_index + fail_after;
+            }
+            const made = tx.changes.items.len;
+            const result = text_transform.apply(failing.allocator(), &doc, &own, &tx);
+            const ref_result = applyReference(text_transform, ref_failing.allocator(), &ref_doc, &ref_own, &ref_tx);
+            failing.fail_index = std.math.maxInt(usize);
+            ref_failing.fail_index = std.math.maxInt(usize);
+            try std.testing.expectEqual(ref_result, result);
+            try expectSameText(&doc, &ref_doc);
+            try std.testing.expectEqualSlices(document.Change, ref_tx.changes.items, tx.changes.items);
+            try std.testing.expectEqualSlices(Selection, ref_own.items.items, own.items.items);
+            try std.testing.expectEqual(ref_own.primary, own.primary);
+
+            try expectMapsAlike(gpa, &doc, &other, tx.changes.items[made..]);
+        }
+        try expectMapsAlike(gpa, &doc, &both, tx.changes.items);
+
+        // Undo the edits, newest first, then redo them, then undo them
+        // again: runs made front to back and back to front, one call each
+        // and all in one call.
+        var history = try cloneSelections(gpa, &other);
+        defer history.deinit(gpa);
+        var replayed: Transaction = .{};
+        defer replayed.deinit(gpa);
+        try tx.undo(gpa, &doc, &replayed);
+        try expectMapsAlike(gpa, &doc, &other, replayed.changes.items);
+        const undone = replayed.changes.items.len;
+        try tx.redo(gpa, &doc, &replayed);
+        try expectMapsAlike(gpa, &doc, &other, replayed.changes.items[undone..]);
+        const redone = replayed.changes.items.len;
+        try tx.undo(gpa, &doc, &replayed);
+        try expectMapsAlike(gpa, &doc, &other, replayed.changes.items[redone..]);
+        try expectMapsAlike(gpa, &doc, &history, replayed.changes.items);
+    }
 }
