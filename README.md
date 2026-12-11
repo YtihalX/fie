@@ -8,10 +8,10 @@ UTF-8. `Rope` and `Document` convert byte offsets to and from row/column
 points, which Tree-sitter edits need. `Syntax` parses a document with
 Tree-sitter and turns highlight query captures into non-overlapping
 highlight spans. `Selections` hold a user's or agent's selections over a
-document and follow its edits. Commands edit a document at every selection
-and report the changes. A `Buffer` owns a document, its syntax tree and its
-selection sets, passes every command's changes to all of them, keeps an
-undo history, and opens and saves the document's file.
+document and follow its edits. Text transforms edit a document at every
+selection and report the changes. A `Buffer` owns a document, its syntax
+tree and its selection sets, passes every edit's changes to all of them,
+keeps an undo history, and opens and saves the document's file.
 
 ## Design principle
 
@@ -120,8 +120,8 @@ The tests use the vendored Zig grammar and its highlight query.
   Lua: a repeat tries the longest run first, and an unanchored pattern
   matches anywhere. Anything else fails with `UnsupportedPattern`.
 - **`Syntax` follows edits.** `init` parses the whole document and records
-  its version. After each command, and before the next, `edit` takes the
-  command's changes in the order they were made, updates the tree for each,
+  its version. After each edit, and before the next, `edit` takes the
+  edit's changes in the order they were made, updates the tree for each,
   and reparses once, reusing the parts the edits didn't touch. Changes that
   don't lead from the tree's version to the document's are a caller bug,
   and `highlights` asserts the tree is at the document's version.
@@ -153,14 +153,14 @@ The implementation and tests live together in
   `head`.
 - **Selections live outside `Document`.** Each user or agent keeps its own,
   and every `Change` must be mapped through all of them.
-- **Selections follow edits they didn't make.** `map` takes one command's
+- **Selections follow edits they didn't make.** `map` takes one edit's
   changes and maps every offset through each in order. It leaves offsets
   before an edit alone and shifts the ones after it. An offset in deleted
   text moves to the deletion's start. An empty selection stays before text
   inserted at it, and a non-empty one never grows from text inserted at its
   edges, so a block cursor stays on its character. Direction is kept.
-  Widening and merging run once, after the last change. The command that
-  made the edits places its own selections itself.
+  Widening and merging run once, after the last change. The text transform
+  that made the edits places its own selections itself.
 - **`Selections` is a sorted set with a primary.** It holds at least one
   selection, sorted by start. Selections that overlap merge, and so do
   selections that touch when one is empty; non-empty selections that touch
@@ -185,31 +185,41 @@ The implementation and tests live together in
 ## Current editing behavior
 
 The implementation and tests live together in
-[src/command.zig](src/command.zig).
+[src/transform.zig](src/transform.zig).
 
-- **A command edits at every selection, back to front.** An edit only
-  shifts text after it, so each edit uses its selection's offsets as they
-  were. A command makes its edits through a `Transaction`, which records
-  each edit's `Change` and the text it removed or inserted, in the order
-  made, and places its own selections. `Buffer` passes the changes to
-  everything else that follows the document: other `Selections` through
-  `map`, and `Syntax` through `edit`, which reparses once per command.
-- **`delete` removes every selection's text.** Each selection becomes a
-  cursor on the character after its text. An empty selection at the end of
-  the text deletes nothing.
-- **`insert` types before every selection.** Each selection stays on its
-  own text, after what was typed, so the next keystroke lands after this
-  one; an empty selection at the end of the text stays at the end. Text
-  that isn't valid UTF-8 fails with `InvalidUtf8` before any edit, and
-  empty text changes nothing.
-- **`deleteBackward` removes the character before every selection.** Each
-  selection stays on its own text, and one at the start of the text
-  deletes nothing. Neighbouring cursors can delete each other's
-  characters; they then merge.
-- **A failed command keeps the edits it made.** When an edit fails, from
+- **Two kinds of transform.** Following the design principle, a
+  `SelectionTransform` changes selections and only reads the text; a
+  `TextTransform` changes the text its selections address. Only text
+  transforms are edits.
+- **A text transform is an address and a replacement.** At every
+  selection it replaces the range its `address` gives with its `text`:
+  `selection` addresses the selection's own text, `start` the empty range
+  at its start, and `character_before` the character before its start,
+  empty at the start of the text. `delete` is the selection with no text,
+  `delete_backward` the character before with no text, and `insert(text)`
+  the start with `text`. Text that isn't valid UTF-8 fails with
+  `InvalidUtf8` before any edit; an empty range with no text changes
+  nothing.
+- **Edits go back to front.** An edit only shifts text after it, so each
+  address uses its selection's offsets as they were; addresses must not
+  overlap. A replacement of non-empty text is recorded as an insert at its
+  end, then a delete of it, through a `Transaction`, which records each
+  edit's `Change` and the text it removed or inserted. `Buffer` passes the
+  changes to everything else that follows the document: other `Selections`
+  through `map`, and `Syntax` through `edit`, which reparses once per edit.
+- **Each selection keeps its own text.** For its own replacement, offsets
+  after the replaced range shift, offsets at or before its start stay, and
+  offsets inside it move to the end of the new text. Other selections'
+  replacements move it as `map` does. So a deleted selection becomes a
+  cursor on the character after it, typed text goes before a selection
+  and the next keystroke lands after it, a selection whose text was
+  replaced covers the new text, and a cursor at the end of the text stays
+  at the end. Selections then widen and merge as `Selections` requires:
+  neighbouring cursors that delete each other's characters merge.
+- **A failed edit keeps what it changed.** When an edit fails, from
   allocation or version overflow, the edits before it stay, the
-  transaction holds exactly those, the command's selections are placed for
-  them, and the error is returned. Undo takes them back.
+  transaction holds exactly those, every selection is placed for them, and
+  the error is returned. Undo takes them back.
 
 ## Current buffer behavior
 
@@ -221,16 +231,18 @@ The implementation and tests live together in
   view or agent, which holds only the set's id. Ids are never reused, and
   an unknown id is a caller bug. The `Grammar` is shared by every buffer in
   its language and must outlive them.
-- **Text is edited only through `run`.** `run` takes a `Command` and the id
-  of the selection set it acts at. After the command, also one that failed
-  partway, it maps every other selection set through the command's changes
-  and updates the syntax tree, then returns the command's result. A `move`
-  changes no text, so only its own set changes; so does `addSelection`.
-- **A buffer with a language stays under 4 GiB.** `insert` fails with
-  `DocumentTooLarge` before editing when the text typed at every selection
-  would grow the document past Tree-sitter's 32-bit offsets, so the tree
-  never falls behind the document. A buffer without a language has no such
-  limit, and no highlights.
+- **Text changes only through `edit`, `undo` and `redo`.** `edit` takes a
+  `TextTransform` and the id of the selection set it applies at, as one
+  undo step. After it, also when it failed partway, every other selection
+  set is mapped through its changes and the syntax tree updated, then its
+  result is returned. `select` applies a `SelectionTransform` to one set
+  alone, changing no text and recording no history; so does
+  `addSelection`.
+- **A buffer with a language stays under 4 GiB.** `edit` fails with
+  `DocumentTooLarge` before editing when the text it would add at every
+  selection could grow the document past Tree-sitter's 32-bit offsets, so
+  the tree never falls behind the document. A buffer without a language
+  has no such limit, and no highlights.
 - **One allocator.** A `Buffer` keeps the allocator it was given and uses
   it for the document, the selection sets, the transaction and the history.
 
@@ -240,18 +252,19 @@ The implementation and tests live together in
 [src/history.zig](src/history.zig), used by
 [src/buffer.zig](src/buffer.zig).
 
-- **One linear history per buffer.** Every `run` that edits records one
-  entry: its transaction and the selections of the set that ran it, before
-  and after. A failed command is recorded with the edits it made. Save's
-  added final line break is an entry with no author. A new entry discards
-  what could be redone, and the history has no size limit.
-- **`undo` and `redo` are commands.** They act on the buffer's history,
-  whichever set made the edit, so undo also takes back an agent's edit.
-  `undo` replays an entry's edits inverted, newest first; `redo` replays
-  them in order. The entry's author gets back its selections from before
-  or after it, every other set is mapped, and the tree follows. With
-  nothing to undo or redo, nothing happens.
-- **Recording can't fail after an edit.** `run` reserves room in the
+- **One linear history per buffer.** Every `edit` records one entry: its
+  transaction and the selections of the set it applied at, before and
+  after. A failed edit is recorded with what it changed. Save's added
+  final line break is addressed by a cursor at the end of the text in a
+  selection set of its own, and recorded as an entry with no author. A new
+  entry discards what could be redone, and the history has no size limit.
+- **`undo` and `redo` act on the buffer's history**, whichever set made the
+  edit, so undo also takes back an agent's edit. `undo` replays an entry's
+  edits inverted, newest first; `redo` replays them in order. The entry's
+  author gets back its selections from before or after it, every other set
+  is mapped, and the tree follows. With nothing to undo or redo, nothing
+  happens.
+- **Recording can't fail after an edit.** `edit` reserves room in the
   history and copies the author's selections before editing. A replay that
   fails partway keeps what it replayed, which every set follows, as an
   entry of its own that undo takes back.

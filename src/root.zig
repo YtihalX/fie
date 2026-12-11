@@ -3,7 +3,7 @@ pub const document = @import("document.zig");
 pub const highlight = @import("highlight.zig");
 pub const syntax = @import("syntax.zig");
 pub const selection = @import("selection.zig");
-pub const command = @import("command.zig");
+pub const transform = @import("transform.zig");
 pub const buffer = @import("buffer.zig");
 pub const file = @import("file.zig");
 pub const history = @import("history.zig");
@@ -15,7 +15,7 @@ test {
     _ = highlight;
     _ = syntax;
     _ = selection;
-    _ = command;
+    _ = transform;
     _ = buffer;
     _ = file;
     _ = history;

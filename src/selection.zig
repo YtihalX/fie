@@ -152,8 +152,8 @@ fn mapOffset(offset: ByteOffset, change: Change, bias: Bias) ByteOffset {
 /// selection at the end of the text. Selections that overlap merge, and so do
 /// selections that touch when one of them is empty; two non-empty selections
 /// that touch stay apart. `add`, `map` and `move` widen empty selections
-/// before merging, so this holds; a command that places its own selections
-/// writes `items` directly and keeps it itself.
+/// before merging, so this holds; a text transform that places its own
+/// selections writes `items` directly, then calls `widenAndMerge`.
 pub const Selections = struct {
     items: std.ArrayList(Selection),
     /// The index of the selection a view follows.
@@ -190,19 +190,25 @@ pub const Selections = struct {
         if (changes.len == 0) return;
         for (changes[0 .. changes.len - 1], changes[1..]) |a, b| std.debug.assert(b.version == a.version + 1);
         std.debug.assert(doc.version == changes[changes.len - 1].version);
-        // Mapping keeps starts in order, and widening doesn't move them.
+        // Mapping keeps starts in order.
         for (self.items.items) |*selection| {
-            var mapped = selection.*;
-            for (changes) |change| mapped = mapped.map(change);
-            selection.* = mapped.minWidth1(doc);
+            for (changes) |change| selection.* = selection.map(change);
         }
-        self.normalize();
+        self.widenAndMerge(doc);
     }
 
     /// Move every selection by `motion` and merge the ones that meet.
     pub fn move(self: *Selections, doc: *const Document, motion: Motion, extend: bool) void {
         // Targets follow the order of the cursors, so starts stay in order.
-        for (self.items.items) |*selection| selection.* = selection.move(doc, motion, extend).minWidth1(doc);
+        for (self.items.items) |*selection| selection.* = selection.move(doc, motion, extend);
+        self.widenAndMerge(doc);
+    }
+
+    /// Widen empty selections, then merge, so the rules above hold again
+    /// after `items` was written directly. `items` must be sorted by start;
+    /// widening doesn't move starts.
+    pub fn widenAndMerge(self: *Selections, doc: *const Document) void {
+        for (self.items.items) |*selection| selection.* = selection.minWidth1(doc);
         self.normalize();
     }
 

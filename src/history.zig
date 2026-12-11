@@ -10,9 +10,9 @@ const Selection = selection.Selection;
 const Selections = selection.Selections;
 const SelectionSetId = @import("buffer.zig").SelectionSetId;
 
-/// The edits of one command, each with the text it removed or inserted, so
-/// they can be undone and redone. Commands edit through it instead of
-/// calling `Document` directly.
+/// The edits of one text transform, each with the text it removed or
+/// inserted, so they can be undone and redone. Text transforms edit
+/// through it instead of calling `Document` directly.
 pub const Transaction = struct {
     /// One per edit, in the order made; each is a pure insert or delete.
     changes: std.ArrayList(Change) = .empty,
@@ -54,6 +54,23 @@ pub const Transaction = struct {
         const change = try doc.delete(range) orelse return;
         self.text.items.len += len;
         self.changes.appendAssumeCapacity(change);
+    }
+
+    /// Replace `range`, which must lie within the text at code-point
+    /// boundaries, with `text`: an insert at its end, then a delete of it,
+    /// both recorded. An empty range only inserts and empty text only
+    /// deletes. When it fails, neither the document nor the transaction
+    /// changes.
+    pub fn replace(self: *Transaction, gpa: Allocator, doc: *Document, range: Range, text: []const u8) !void {
+        if (range.start == range.end) return self.insert(gpa, doc, range.start, text);
+        if (text.len == 0) return self.delete(gpa, doc, range);
+        if (doc.version > std.math.maxInt(u64) - 2) return error.VersionOverflow;
+        try self.changes.ensureUnusedCapacity(gpa, 2);
+        try self.text.ensureUnusedCapacity(gpa, text.len + range.end - range.start);
+        // Only the insert can fail, so it goes first; the delete then has
+        // its room and version reserved.
+        try self.insert(gpa, doc, range.end, text);
+        self.delete(gpa, doc, range) catch unreachable;
     }
 
     /// Undo `self`'s edits in `doc`, which must be as they left it, newest
@@ -139,10 +156,10 @@ pub const Snapshot = struct {
     }
 };
 
-/// What one command changed.
+/// What one edit changed.
 pub const Entry = struct {
     transaction: Transaction,
-    /// The selection set that ran the command, with its selections before
+    /// The selection set the edit was made at, with its selections before
     /// and after; null for edits no set made.
     author: ?Author,
 
@@ -207,7 +224,7 @@ test "Transaction undoes and redoes its edits" {
     var doc = try Document.init("hello world", gpa);
     defer doc.deinit();
 
-    // Back to front, as a command edits: replace "world", then "hello".
+    // Back to front, as a text transform edits: replace "world", then "hello".
     var tx: Transaction = .{};
     defer tx.deinit(gpa);
     try tx.delete(gpa, &doc, .{ .start = 6, .end = 11 });
