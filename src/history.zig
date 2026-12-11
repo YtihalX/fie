@@ -148,6 +148,11 @@ pub const Snapshot = struct {
         self.* = undefined;
     }
 
+    /// Make room for a copy of up to `capacity` selections, keeping this one.
+    pub fn ensureCapacity(self: *Snapshot, gpa: Allocator, capacity: usize) Allocator.Error!void {
+        if (self.buffer.len < capacity) self.buffer = try gpa.realloc(self.buffer, capacity);
+    }
+
     /// Make `set` this copy again. `set.items` must have room for `len`.
     pub fn restore(self: *const Snapshot, set: *Selections) void {
         set.items.clearRetainingCapacity();
@@ -156,11 +161,12 @@ pub const Snapshot = struct {
     }
 };
 
-/// What one edit changed.
+/// What one undo step changed: the transactions of one or more edits.
 pub const Entry = struct {
-    transaction: Transaction,
-    /// The selection set the edit was made at, with its selections before
-    /// and after; null for edits no set made.
+    /// In the order made; never empty.
+    transactions: std.ArrayList(Transaction),
+    /// The selection set the edits were made at, with its selections before
+    /// the first and after the last; null for edits no set made.
     author: ?Author,
 
     pub const Author = struct {
@@ -170,12 +176,29 @@ pub const Entry = struct {
     };
 
     pub fn deinit(self: *Entry, gpa: Allocator) void {
-        self.transaction.deinit(gpa);
+        for (self.transactions.items) |*tx| tx.deinit(gpa);
+        self.transactions.deinit(gpa);
         if (self.author) |*author| {
             author.before.deinit(gpa);
             author.after.deinit(gpa);
         }
         self.* = undefined;
+    }
+
+    /// Undo every edit in `doc`, newest first, recording the inverse edits
+    /// in `out`, as `Transaction.undo` does.
+    pub fn undo(self: *const Entry, gpa: Allocator, doc: *Document, out: *Transaction) error{ OutOfMemory, VersionOverflow }!void {
+        var index = self.transactions.items.len;
+        while (index > 0) {
+            index -= 1;
+            try self.transactions.items[index].undo(gpa, doc, out);
+        }
+    }
+
+    /// Redo every edit in `doc` in the order made, recording them in `out`,
+    /// as `Transaction.redo` does.
+    pub fn redo(self: *const Entry, gpa: Allocator, doc: *Document, out: *Transaction) error{ OutOfMemory, VersionOverflow }!void {
+        for (self.transactions.items) |*tx| try tx.redo(gpa, doc, out);
     }
 };
 
@@ -187,10 +210,13 @@ pub const History = struct {
     /// The position whose text was last saved; null once an entry it needs
     /// was discarded.
     saved: ?usize = 0,
+    /// The next entry's list of transactions, allocated by `reserve`.
+    spare: std.ArrayList(Transaction) = .empty,
 
     pub fn deinit(self: *History, gpa: Allocator) void {
         for (self.entries.items) |*entry| entry.deinit(gpa);
         self.entries.deinit(gpa);
+        self.spare.deinit(gpa);
         self.* = undefined;
     }
 
@@ -198,17 +224,23 @@ pub const History = struct {
     /// fail.
     pub fn reserve(self: *History, gpa: Allocator) Allocator.Error!void {
         try self.entries.ensureUnusedCapacity(gpa, 1);
+        try self.spare.ensureTotalCapacity(gpa, 1);
     }
 
-    /// Record `entry` as the newest, discarding what could be redone. A
-    /// `reserve` must have succeeded since the last push.
-    pub fn push(self: *History, gpa: Allocator, entry: Entry) void {
+    /// Record `tx`, which must hold edits, and `author` as the newest entry,
+    /// discarding what could be redone. A `reserve` must have succeeded
+    /// since the last push.
+    pub fn push(self: *History, gpa: Allocator, tx: Transaction, author: ?Entry.Author) void {
+        std.debug.assert(tx.changes.items.len > 0);
         for (self.entries.items[self.position..]) |*discarded| discarded.deinit(gpa);
         self.entries.shrinkRetainingCapacity(self.position);
         if (self.saved) |saved| {
             if (saved > self.position) self.saved = null;
         }
-        self.entries.appendAssumeCapacity(entry);
+        var transactions = self.spare;
+        self.spare = .empty;
+        transactions.appendAssumeCapacity(tx);
+        self.entries.appendAssumeCapacity(.{ .transactions = transactions, .author = author });
         self.position += 1;
     }
 };

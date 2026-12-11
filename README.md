@@ -252,12 +252,21 @@ The implementation and tests live together in
 [src/history.zig](src/history.zig), used by
 [src/buffer.zig](src/buffer.zig).
 
-- **One linear history per buffer.** Every `edit` records one entry: its
-  transaction and the selections of the set it applied at, before and
-  after. A failed edit is recorded with what it changed. Save's added
-  final line break is addressed by a cursor at the end of the text in a
-  selection set of its own, and recorded as an entry with no author. A new
-  entry discards what could be redone, and the history has no size limit.
+- **One linear history per buffer.** Each entry is one undo step: the
+  transactions of one or more edits and the selections of the set they
+  were made at, before the first and after the last. A failed edit is
+  recorded with what it changed. Save's added final line break is
+  addressed by a cursor at the end of the text in a selection set of its
+  own, and recorded as an entry with no author. A new entry discards what
+  could be redone, and the history has no size limit.
+- **A set's edits are one undo step each, or join an open step.**
+  `beginStep` opens a step for a selection set and `endStep` closes it.
+  While it is open, each `edit` at the set joins the newest entry if that
+  entry holds the step's earlier edits; otherwise it starts a new entry
+  that later edits join. Another set's edit, an undo or redo, and a save
+  each split the step there: the step stays open, and the next edit starts
+  a new entry. So an undo never stops partway through another set's edit,
+  and undoing back to a save always reaches the saved text.
 - **`undo` and `redo` act on the buffer's history**, whichever set made the
   edit, so undo also takes back an agent's edit. `undo` replays an entry's
   edits inverted, newest first; `redo` replays them in order. The entry's
@@ -265,9 +274,9 @@ The implementation and tests live together in
   is mapped, and the tree follows. With nothing to undo or redo, nothing
   happens.
 - **Recording can't fail after an edit.** `edit` reserves room in the
-  history and copies the author's selections before editing. A replay that
-  fails partway keeps what it replayed, which every set follows, as an
-  entry of its own that undo takes back.
+  history, or in the entry it joins, and copies the author's selections
+  before editing. A replay that fails partway keeps what it replayed,
+  which every set follows, as an entry of its own that undo takes back.
 - **Undo and redo know the saved text.** The history remembers its
   position at the last save. Arriving back at it marks the document saved;
   an edit that discards it leaves the buffer dirty until the next save.

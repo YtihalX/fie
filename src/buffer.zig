@@ -22,6 +22,19 @@ const file = @import("file.zig");
 /// One selection set in a `Buffer`. Ids are never reused.
 pub const SelectionSetId = enum(u32) { _ };
 
+/// A selection set and whether its edits join one undo step.
+const SelectionSet = struct {
+    selections: Selections,
+    /// Non-null while a step is open.
+    step: ?Step = null,
+
+    const Step = struct {
+        /// The history entry the step's edits go into; null until the next
+        /// edit makes one, which happens after anything split the step.
+        entry: ?usize = null,
+    };
+};
+
 /// A document and everything that follows its edits: its syntax tree, when
 /// it has a language, and one selection set per view or agent. Change its
 /// text only through `edit`, `undo` and `redo`, which pass every change to
@@ -32,7 +45,7 @@ pub const Buffer = struct {
     document: Document,
     /// Null when the buffer has no language.
     syntax: ?Syntax,
-    selection_sets: std.array_hash_map.Auto(SelectionSetId, Selections),
+    selection_sets: std.array_hash_map.Auto(SelectionSetId, SelectionSet),
     next_id: u32,
     /// The edits being made, kept between edits for their capacity.
     tx: Transaction,
@@ -124,10 +137,13 @@ pub const Buffer = struct {
         try atomic.replace(io);
         self.document.markSaved();
         self.history.saved = self.history.position;
+        // Growing the entry the text was saved at would make undoing back
+        // to it wrong; the next edit starts a new one.
+        self.splitSteps();
     }
 
     pub fn deinit(self: *Buffer) void {
-        for (self.selection_sets.values()) |*set| set.deinit(self.gpa);
+        for (self.selection_sets.values()) |*set| set.selections.deinit(self.gpa);
         self.selection_sets.deinit(self.gpa);
         self.tx.deinit(self.gpa);
         self.history.deinit(self.gpa);
@@ -143,32 +159,47 @@ pub const Buffer = struct {
         const id: SelectionSetId = @fromBackingInt(@intCast(self.next_id));
         var set = try Selections.init(self.gpa, &self.document, initial);
         errdefer set.deinit(self.gpa);
-        try self.selection_sets.putNoClobber(self.gpa, id, set);
+        try self.selection_sets.putNoClobber(self.gpa, id, .{ .selections = set });
         self.next_id += 1;
         return id;
     }
 
     pub fn removeSelectionSet(self: *Buffer, id: SelectionSetId) void {
         var removed = self.selection_sets.fetchSwapRemove(id).?;
-        removed.value.deinit(self.gpa);
+        removed.value.selections.deinit(self.gpa);
     }
 
     pub fn selectionSet(self: *const Buffer, id: SelectionSetId) *const Selections {
-        return self.selection_sets.getPtr(id).?;
+        return &self.selection_sets.getPtr(id).?.selections;
     }
 
     /// Add `sel` to the selection set `id` as its primary, as
     /// `Selections.add` does.
     pub fn addSelection(self: *Buffer, id: SelectionSetId, sel: Selection) Allocator.Error!void {
-        try self.selection_sets.getPtr(id).?.add(self.gpa, &self.document, sel);
+        try self.selection_sets.getPtr(id).?.selections.add(self.gpa, &self.document, sel);
     }
 
-    /// Apply `text_transform` at the selection set `id`, as one undo step.
-    /// Its changes then go to every other selection set and to the syntax
-    /// tree, also when it fails partway, and into the history, before its
-    /// result is returned.
+    /// Edits at `id` from now on join one undo step, until `endStep`: each
+    /// joins the newest history entry when that entry has the step's earlier
+    /// edits and nothing was undone, redone or saved since; otherwise it
+    /// starts a new entry, which later edits join. Beginning a step while
+    /// one is open starts the next edit in a new entry.
+    pub fn beginStep(self: *Buffer, id: SelectionSetId) void {
+        self.selection_sets.getPtr(id).?.step = .{};
+    }
+
+    /// Edits at `id` from now on are an undo step each.
+    pub fn endStep(self: *Buffer, id: SelectionSetId) void {
+        self.selection_sets.getPtr(id).?.step = null;
+    }
+
+    /// Apply `text_transform` at the selection set `id`, as a new undo
+    /// step, or as part of the open one. Its changes then go to every other
+    /// selection set and to the syntax tree, also when it fails partway,
+    /// and into the history, before its result is returned.
     pub fn edit(self: *Buffer, id: SelectionSetId, text_transform: TextTransform) !void {
-        const own = self.selection_sets.getPtr(id).?;
+        const set = self.selection_sets.getPtr(id).?;
+        const own = &set.selections;
         // Keep a document with a syntax tree within Tree-sitter's 32-bit
         // offsets, so the tree can always follow it. Each selection adds at
         // most the text.
@@ -181,6 +212,27 @@ pub const Buffer = struct {
         // Reserve what recording needs before editing, so no edit made can
         // be left out of the history. Text transforms never add selections,
         // so room for as many as there are now is enough for after.
+        const joined: ?*history.Entry = if (set.step) |step| joined: {
+            const index = step.entry orelse break :joined null;
+            if (index + 1 != self.history.position) break :joined null;
+            break :joined &self.history.entries.items[index];
+        } else null;
+        if (joined) |entry| {
+            std.debug.assert(entry.author.?.id == id);
+            try entry.transactions.ensureUnusedCapacity(self.gpa, 1);
+            try entry.author.?.after.ensureCapacity(self.gpa, own.items.items.len);
+
+            self.tx.clear();
+            const result = text_transform.apply(self.gpa, &self.document, own, &self.tx);
+            self.follow(id);
+            if (self.tx.changes.items.len > 0) {
+                entry.transactions.appendAssumeCapacity(self.tx);
+                self.tx = .{};
+                entry.author.?.after.fill(own);
+            }
+            return result;
+        }
+
         try self.history.reserve(self.gpa);
         var before = try Snapshot.copy(self.gpa, own);
         var after = Snapshot.reserve(self.gpa, own.items.items.len) catch |err| {
@@ -192,14 +244,16 @@ pub const Buffer = struct {
         const result = text_transform.apply(self.gpa, &self.document, own, &self.tx);
         self.follow(id);
         after.fill(own);
-        self.record(.{ .id = id, .before = before, .after = after });
+        if (self.record(.{ .id = id, .before = before, .after = after })) {
+            if (set.step) |*step| step.entry = self.history.position - 1;
+        }
         return result;
     }
 
     /// Apply `selection_transform` to the selection set `id` alone; the
     /// text, the history and every other set stay as they are.
     pub fn select(self: *Buffer, id: SelectionSetId, selection_transform: SelectionTransform) void {
-        selection_transform.apply(&self.document, self.selection_sets.getPtr(id).?);
+        selection_transform.apply(&self.document, &self.selection_sets.getPtr(id).?.selections);
     }
 
     /// Replace `out` with the highlights in `range`, as `Syntax.highlights`
@@ -227,6 +281,7 @@ pub const Buffer = struct {
     }
 
     fn replay(self: *Buffer, index: usize, direction: enum { undo, redo }) !void {
+        self.splitSteps();
         // Reserve before editing: room to record a replay that fails
         // partway, and room to restore the author's selections.
         try self.history.reserve(self.gpa);
@@ -237,27 +292,34 @@ pub const Buffer = struct {
             .redo => &a.after,
         } else null;
         const author_set = if (author) |a| self.selection_sets.getPtr(a.id) else null;
-        if (author_set) |set| try set.items.ensureTotalCapacity(self.gpa, snapshot.?.len);
+        if (author_set) |set| try set.selections.items.ensureTotalCapacity(self.gpa, snapshot.?.len);
 
         self.tx.clear();
         const result = switch (direction) {
-            .undo => entry.transaction.undo(self.gpa, &self.document, &self.tx),
-            .redo => entry.transaction.redo(self.gpa, &self.document, &self.tx),
+            .undo => entry.undo(self.gpa, &self.document, &self.tx),
+            .redo => entry.redo(self.gpa, &self.document, &self.tx),
         };
         result catch |err| {
             // What was replayed stays, as for an edit that fails partway:
             // every set follows it, and it becomes an entry of its own.
             self.follow(null);
-            self.record(null);
+            _ = self.record(null);
             return err;
         };
         self.follow(if (author_set != null) author.?.id else null);
-        if (author_set) |set| snapshot.?.restore(set);
+        if (author_set) |set| snapshot.?.restore(&set.selections);
         switch (direction) {
             .undo => self.history.position -= 1,
             .redo => self.history.position += 1,
         }
         if (self.history.saved == self.history.position) self.document.markSaved();
+    }
+
+    /// Make every open step's next edit start a new history entry.
+    fn splitSteps(self: *Buffer) void {
+        for (self.selection_sets.values()) |*set| {
+            if (set.step) |*step| step.entry = null;
+        }
     }
 
     fn addFinalLineBreak(self: *Buffer) !void {
@@ -272,7 +334,7 @@ pub const Buffer = struct {
         self.tx.clear();
         const result = TextTransform.insert("\n").apply(self.gpa, doc, &at_end, &self.tx);
         self.follow(null);
-        self.record(null);
+        _ = self.record(null);
         return result;
     }
 
@@ -281,26 +343,28 @@ pub const Buffer = struct {
     fn follow(self: *Buffer, author: ?SelectionSetId) void {
         for (self.selection_sets.keys(), self.selection_sets.values()) |id, *set| {
             if (author != null and id == author.?) continue;
-            set.map(&self.document, self.tx.changes.items);
+            set.selections.map(&self.document, self.tx.changes.items);
         }
         // Every text in the history fit when it was made, and edits keep a
         // document with a syntax tree under 4 GiB.
         if (self.syntax) |*syn| syn.edit(&self.document, self.tx.changes.items) catch unreachable;
     }
 
-    /// Move the edits in `tx` into the history with `author`, after
-    /// `History.reserve`. Without edits, there is nothing to record.
-    fn record(self: *Buffer, author: ?history.Entry.Author) void {
+    /// Move the edits in `tx` into the history as a new entry with
+    /// `author`, after `History.reserve`, and tell whether there were any.
+    /// Without edits, there is nothing to record.
+    fn record(self: *Buffer, author: ?history.Entry.Author) bool {
         if (self.tx.changes.items.len == 0) {
             if (author) |a| {
                 var unused = a;
                 unused.before.deinit(self.gpa);
                 unused.after.deinit(self.gpa);
             }
-            return;
+            return false;
         }
-        self.history.push(self.gpa, .{ .transaction = self.tx, .author = author });
+        self.history.push(self.gpa, self.tx, author);
         self.tx = .{};
+        return true;
     }
 };
 
@@ -698,4 +762,169 @@ test "Buffer replaces selections' text as one undo step" {
     try buffer.redo();
     try expectText(&buffer.document, "1 1");
     try expectSelections(buffer.selectionSet(id), &.{ .{ .anchor = 0, .head = 1 }, .{ .anchor = 3, .head = 2 } });
+}
+
+test "Buffer groups a step's edits into one undo" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "xy", null);
+    defer buffer.deinit();
+    const id = try buffer.addSelectionSet(.{ .anchor = 1, .head = 2 });
+
+    buffer.beginStep(id);
+    for ([_][]const u8{ "a", "b", "c" }) |key| try buffer.edit(id, .insert(key));
+    buffer.endStep(id);
+    try expectText(&buffer.document, "xabcy");
+    try std.testing.expectEqual(1, buffer.history.entries.items.len);
+
+    // One undo takes back the whole step, cursor included; one redo brings
+    // it all back.
+    try buffer.undo();
+    try expectText(&buffer.document, "xy");
+    try expectSelections(buffer.selectionSet(id), &.{.{ .anchor = 1, .head = 2 }});
+    try buffer.redo();
+    try expectText(&buffer.document, "xabcy");
+    try expectSelections(buffer.selectionSet(id), &.{.{ .anchor = 4, .head = 5 }});
+
+    // After the step ends, each edit is its own undo step again.
+    try buffer.edit(id, .insert("d"));
+    try buffer.edit(id, .insert("e"));
+    try buffer.undo();
+    try expectText(&buffer.document, "xabcdy");
+}
+
+test "Buffer splits a step where another set edits" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "-", null);
+    defer buffer.deinit();
+    const user = try buffer.addSelectionSet(.{ .anchor = 0, .head = 1 });
+    const agent = try buffer.addSelectionSet(.point(1));
+
+    buffer.beginStep(user);
+    try buffer.edit(user, .insert("a"));
+    try buffer.edit(user, .insert("b"));
+    try buffer.edit(agent, .insert("X"));
+    try buffer.edit(user, .insert("c"));
+    try expectText(&buffer.document, "abc-X");
+    try std.testing.expectEqual(3, buffer.history.entries.items.len);
+
+    try buffer.undo();
+    try expectText(&buffer.document, "ab-X");
+    try buffer.undo();
+    try expectText(&buffer.document, "ab-");
+    try buffer.undo();
+    try expectText(&buffer.document, "-");
+}
+
+test "Buffer splits a step at an undo or redo" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "-", null);
+    defer buffer.deinit();
+    const id = try buffer.addSelectionSet(.{ .anchor = 0, .head = 1 });
+
+    buffer.beginStep(id);
+    try buffer.edit(id, .insert("a"));
+    try buffer.edit(id, .insert("b"));
+    try buffer.undo();
+    try expectText(&buffer.document, "-");
+
+    // Typing on starts a new entry and discards what could be redone.
+    try buffer.edit(id, .insert("c"));
+    try buffer.edit(id, .insert("d"));
+    try std.testing.expectEqual(1, buffer.history.entries.items.len);
+    try buffer.redo();
+    try expectText(&buffer.document, "cd-");
+    try buffer.undo();
+    try expectText(&buffer.document, "-");
+
+    // A redo splits too: typing after it starts a new entry.
+    try buffer.redo();
+    try buffer.edit(id, .insert("e"));
+    try std.testing.expectEqual(2, buffer.history.entries.items.len);
+    try buffer.undo();
+    try expectText(&buffer.document, "cd-");
+}
+
+test "Buffer splits a step at a save" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "-\n" });
+    var buffer = try Buffer.open(gpa, io, tmp.dir, "a.txt", null);
+    defer buffer.deinit();
+    const id = try buffer.addSelectionSet(.{ .anchor = 0, .head = 1 });
+
+    buffer.beginStep(id);
+    try buffer.edit(id, .insert("a"));
+    try buffer.save(io);
+    try buffer.edit(id, .insert("b"));
+    try expectText(&buffer.document, "ab-\n");
+    try std.testing.expect(buffer.document.dirty);
+
+    // One undo lands on the saved text.
+    try buffer.undo();
+    try expectText(&buffer.document, "a-\n");
+    try std.testing.expect(!buffer.document.dirty);
+    try buffer.undo();
+    try expectText(&buffer.document, "-\n");
+    try std.testing.expect(buffer.document.dirty);
+}
+
+test "Buffer keeps selections added during a step" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "12", null);
+    defer buffer.deinit();
+    const id = try buffer.addSelectionSet(.{ .anchor = 0, .head = 1 });
+
+    buffer.beginStep(id);
+    try buffer.edit(id, .insert("a"));
+    try buffer.addSelection(id, .{ .anchor = 2, .head = 3 });
+    try buffer.edit(id, .insert("b"));
+    try expectText(&buffer.document, "ab1b2");
+    try expectSelections(buffer.selectionSet(id), &.{ .{ .anchor = 2, .head = 3 }, .{ .anchor = 4, .head = 5 } });
+
+    try buffer.undo();
+    try expectText(&buffer.document, "12");
+    try expectSelections(buffer.selectionSet(id), &.{.{ .anchor = 0, .head = 1 }});
+    try buffer.redo();
+    try expectText(&buffer.document, "ab1b2");
+    try expectSelections(buffer.selectionSet(id), &.{ .{ .anchor = 2, .head = 3 }, .{ .anchor = 4, .head = 5 } });
+    try std.testing.expectEqual(1, buffer.selectionSet(id).primary);
+}
+
+test "Buffer undo takes back a step whose last edit failed" {
+    const gpa = std.testing.allocator;
+
+    // Cursors at four offsets; the long text splits rope leaves as it goes
+    // in. Fail each allocation in turn of the step's second edit, then undo
+    // the step with memory back.
+    const at = [_]usize{ 100, 900, 1700, 2500 };
+    const text: [3000]u8 = @splat(' ');
+    const typed: [600]u8 = @splat('x');
+    var fail_after: usize = 0;
+    while (true) : (fail_after += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{});
+        var buffer = try Buffer.init(failing.allocator(), &text, null);
+        defer buffer.deinit();
+        const id = try buffer.addSelectionSet(.point(at[0]));
+        for (at[1..]) |offset| try buffer.addSelection(id, .point(offset));
+        buffer.beginStep(id);
+        try buffer.edit(id, .insert("a"));
+
+        failing.fail_index = failing.alloc_index + fail_after;
+        const result = buffer.edit(id, .insert(&typed));
+        const failed = failing.has_induced_failure;
+        failing.fail_index = std.math.maxInt(usize);
+        if (failed) try std.testing.expectError(error.OutOfMemory, result) else try result;
+
+        try std.testing.expectEqual(1, buffer.history.entries.items.len);
+        try buffer.undo();
+        try expectText(&buffer.document, &text);
+        try expectSelections(buffer.selectionSet(id), &.{
+            .{ .anchor = 100, .head = 101 },   .{ .anchor = 900, .head = 901 },
+            .{ .anchor = 1700, .head = 1701 }, .{ .anchor = 2500, .head = 2501 },
+        });
+        if (!failed) break;
+    }
 }
