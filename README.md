@@ -13,6 +13,17 @@ and report the changes. A `Buffer` owns a document, its syntax tree and its
 selection sets, passes every command's changes to all of them, keeps an
 undo history, and opens and saves the document's file.
 
+## Design principle
+
+An editing command either transforms selections or transforms the text
+addressed by those selections.
+
+## Research notes
+
+- [Modal editing across editors](docs/research/modal-editing.md): the
+  modes, grammar, counts and transient states of Vim, Neovim, Helix,
+  Kakoune and other modal editors, from their own documentation.
+
 ## Current rope behavior
 
 The implementation and tests live together in [src/rope.zig](src/rope.zig).
