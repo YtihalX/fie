@@ -57,6 +57,11 @@ pub const Document = struct {
         return self.rope.lineCount();
     }
 
+    /// Record that the text now matches what was last saved.
+    pub fn markSaved(self: *Document) void {
+        self.dirty = false;
+    }
+
     /// Insert valid UTF-8 at a code-point boundary. Empty text changes
     /// nothing and returns `null`.
     pub fn insert(self: *Document, offset: ByteOffset, text: []const u8) !?Change {

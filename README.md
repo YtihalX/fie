@@ -10,7 +10,8 @@ Tree-sitter and turns highlight query captures into non-overlapping
 highlight spans. `Selections` hold a user's or agent's selections over a
 document and follow its edits. Commands edit a document at every selection
 and report the changes. A `Buffer` owns a document, its syntax tree and its
-selection sets, and passes every command's changes to all of them.
+selection sets, passes every command's changes to all of them, and opens and
+saves the document's file.
 
 ## Current rope behavior
 
@@ -69,14 +70,12 @@ The implementation and tests live together in
   around an offset without its LF, and `firstNonBlank` its first byte that
   isn't a space or tab. They return `InvalidOffset` for an offset inside a
   code point or past the end.
-- **Line breaks are LF; `\r` is an ordinary character.** Converting line
-  endings is planned for file loading and saving, which don't exist yet. A
-  file whose lines all end in `\r\n` will load with LF and save with `\r\n`
-  again. A file with mixed endings will load as it is, keeping its `\r`
-  characters, so it saves unchanged. Pasted text and agent output will have
-  `\r\n` converted where they enter fie, not in `Document`, because an edit
-  can still join a `\r` to an LF. Converted files' byte offsets differ from
-  the file on disk by one per line.
+- **Line breaks are LF; `\r` is an ordinary character.** A file's line
+  endings are converted when a `Buffer` opens and saves it (see
+  [Current file behavior](#current-file-behavior)). Pasted text and agent
+  output will have `\r\n` converted where they enter fie, not in
+  `Document`, because an edit can still join a `\r` to an LF; neither
+  exists yet.
 
 ## Current highlight ids
 
@@ -222,3 +221,29 @@ The implementation and tests live together in
   limit, and no highlights.
 - **One allocator.** A `Buffer` keeps the allocator it was given and uses
   it for the document, the selection sets and its list of changes.
+
+## Current file behavior
+
+Line endings live in [src/file.zig](src/file.zig); opening and saving in
+[src/buffer.zig](src/buffer.zig).
+
+- **`Buffer.open` reads a whole file.** The file must be valid UTF-8, or
+  opening fails with `InvalidUtf8` and no buffer is made. A missing file
+  gives an empty buffer that `save` creates. The buffer borrows the
+  directory handle it was opened in, which must stay open while it can
+  save. `Buffer.init` makes a buffer with no file.
+- **CRLF files are held with LF.** A file is CRLF when it has an LF and
+  every LF follows a CR; its CRs before LFs are dropped on opening and put
+  back on saving. A file with mixed endings is held as it is, its `\r`
+  characters included, so it saves unchanged. A converted file's byte
+  offsets differ from the file on disk by one per line.
+- **Saving adds a missing final line break.** As in Helix, non-empty text
+  that doesn't end with LF first gets one, as an edit that every selection
+  set and the syntax tree follow; the file then gets it in its line ending.
+- **Saving replaces the file whole.** The text goes to a temporary file in
+  the same directory, which then replaces the file, so a failed save leaves
+  the file as it was and the buffer dirty. The file keeps its permissions;
+  a new file gets the default ones. Through a symlink, the link's target is
+  replaced and the link stays; saving through a symlink to a missing file
+  fails. The file's owner and any hard links are not kept. A successful
+  save marks the document saved.
