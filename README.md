@@ -10,8 +10,8 @@ Tree-sitter and turns highlight query captures into non-overlapping
 highlight spans. `Selections` hold a user's or agent's selections over a
 document and follow its edits. Commands edit a document at every selection
 and report the changes. A `Buffer` owns a document, its syntax tree and its
-selection sets, passes every command's changes to all of them, and opens and
-saves the document's file.
+selection sets, passes every command's changes to all of them, keeps an
+undo history, and opens and saves the document's file.
 
 ## Current rope behavior
 
@@ -178,8 +178,9 @@ The implementation and tests live together in
 
 - **A command edits at every selection, back to front.** An edit only
   shifts text after it, so each edit uses its selection's offsets as they
-  were. A command appends one `Change` per edit to a list, in the order
-  made, and places its own selections. `Buffer` passes the list to
+  were. A command makes its edits through a `Transaction`, which records
+  each edit's `Change` and the text it removed or inserted, in the order
+  made, and places its own selections. `Buffer` passes the changes to
   everything else that follows the document: other `Selections` through
   `map`, and `Syntax` through `edit`, which reparses once per command.
 - **`delete` removes every selection's text.** Each selection becomes a
@@ -195,9 +196,9 @@ The implementation and tests live together in
   deletes nothing. Neighbouring cursors can delete each other's
   characters; they then merge.
 - **A failed command keeps the edits it made.** When an edit fails, from
-  allocation or version overflow, the edits before it stay, the list holds
-  exactly those, the command's selections are placed for them, and the
-  error is returned. Taking them back needs undo, which doesn't exist yet.
+  allocation or version overflow, the edits before it stay, the
+  transaction holds exactly those, the command's selections are placed for
+  them, and the error is returned. Undo takes them back.
 
 ## Current buffer behavior
 
@@ -220,7 +221,32 @@ The implementation and tests live together in
   never falls behind the document. A buffer without a language has no such
   limit, and no highlights.
 - **One allocator.** A `Buffer` keeps the allocator it was given and uses
-  it for the document, the selection sets and its list of changes.
+  it for the document, the selection sets, the transaction and the history.
+
+## Current history behavior
+
+The implementation and tests live together in
+[src/history.zig](src/history.zig), used by
+[src/buffer.zig](src/buffer.zig).
+
+- **One linear history per buffer.** Every `run` that edits records one
+  entry: its transaction and the selections of the set that ran it, before
+  and after. A failed command is recorded with the edits it made. Save's
+  added final line break is an entry with no author. A new entry discards
+  what could be redone, and the history has no size limit.
+- **`undo` and `redo` are commands.** They act on the buffer's history,
+  whichever set made the edit, so undo also takes back an agent's edit.
+  `undo` replays an entry's edits inverted, newest first; `redo` replays
+  them in order. The entry's author gets back its selections from before
+  or after it, every other set is mapped, and the tree follows. With
+  nothing to undo or redo, nothing happens.
+- **Recording can't fail after an edit.** `run` reserves room in the
+  history and copies the author's selections before editing. A replay that
+  fails partway keeps what it replayed, which every set follows, as an
+  entry of its own that undo takes back.
+- **Undo and redo know the saved text.** The history remembers its
+  position at the last save. Arriving back at it marks the document saved;
+  an edit that discards it leaves the buffer dirty until the next save.
 
 ## Current file behavior
 

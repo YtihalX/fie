@@ -6,6 +6,7 @@ pub const selection = @import("selection.zig");
 pub const command = @import("command.zig");
 pub const buffer = @import("buffer.zig");
 pub const file = @import("file.zig");
+pub const history = @import("history.zig");
 const std = @import("std");
 
 test {
@@ -17,4 +18,5 @@ test {
     _ = command;
     _ = buffer;
     _ = file;
+    _ = history;
 }

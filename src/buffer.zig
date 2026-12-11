@@ -12,6 +12,10 @@ const Selection = selection.Selection;
 const Selections = selection.Selections;
 const Motion = selection.Motion;
 const command = @import("command.zig");
+const history = @import("history.zig");
+const Transaction = history.Transaction;
+const History = history.History;
+const Snapshot = history.Snapshot;
 const file = @import("file.zig");
 
 /// One selection set in a `Buffer`. Ids are never reused.
@@ -23,6 +27,9 @@ pub const Command = union(enum) {
     delete_backward,
     insert: []const u8,
     move: struct { motion: Motion, extend: bool },
+    /// Undo or redo the buffer's last undone edit, whichever set made it.
+    undo,
+    redo,
 };
 
 /// A document and everything that follows its edits: its syntax tree, when
@@ -36,8 +43,9 @@ pub const Buffer = struct {
     syntax: ?Syntax,
     selection_sets: std.array_hash_map.Auto(SelectionSetId, Selections),
     next_id: u32,
-    /// One command's changes, kept between commands for their capacity.
-    changes: std.ArrayList(Change),
+    /// The edits being made, kept between commands for their capacity.
+    tx: Transaction,
+    history: History,
     /// Where `save` writes; null for a buffer made without a file.
     location: ?Location,
     /// The line ending of the file, which `save` writes back.
@@ -60,7 +68,8 @@ pub const Buffer = struct {
             .syntax = if (grammar) |language| try Syntax.init(language, &doc) else null,
             .selection_sets = .empty,
             .next_id = 0,
-            .changes = .empty,
+            .tx = .{},
+            .history = .{},
             .location = null,
             .line_ending = .lf,
         };
@@ -123,12 +132,14 @@ pub const Buffer = struct {
         writer.interface.flush() catch return writer.err orelse error.WriteFailed;
         try atomic.replace(io);
         self.document.markSaved();
+        self.history.saved = self.history.position;
     }
 
     pub fn deinit(self: *Buffer) void {
         for (self.selection_sets.values()) |*set| set.deinit(self.gpa);
         self.selection_sets.deinit(self.gpa);
-        self.changes.deinit(self.gpa);
+        self.tx.deinit(self.gpa);
+        self.history.deinit(self.gpa);
         if (self.syntax) |*syn| syn.deinit(self.gpa);
         if (self.location) |location| self.gpa.free(location.path);
         self.document.deinit();
@@ -163,30 +174,39 @@ pub const Buffer = struct {
 
     /// Run `cmd` at the selection set `id`. Its changes then go to every
     /// other selection set and to the syntax tree, also when it fails
-    /// partway, before its result is returned.
+    /// partway, and into the history, before its result is returned.
     pub fn run(self: *Buffer, id: SelectionSetId, cmd: Command) !void {
         const own = self.selection_sets.getPtr(id).?;
-        const doc = &self.document;
         switch (cmd) {
-            .move => |move| return own.move(doc, move.motion, move.extend),
+            .move => |move| return own.move(&self.document, move.motion, move.extend),
+            .undo => return self.undo(),
+            .redo => return self.redo(),
             // Keep a document with a syntax tree within Tree-sitter's
             // 32-bit offsets, so the tree can always follow it.
             .insert => |text| if (self.syntax != null) {
                 const growth = std.math.mul(usize, text.len, own.items.items.len) catch return error.DocumentTooLarge;
-                const length = std.math.add(usize, doc.len(), growth) catch return error.DocumentTooLarge;
+                const length = std.math.add(usize, self.document.len(), growth) catch return error.DocumentTooLarge;
                 if (length > std.math.maxInt(u32)) return error.DocumentTooLarge;
             },
             .delete, .delete_backward => {},
         }
 
-        self.changes.clearRetainingCapacity();
-        defer self.follow(id);
-        switch (cmd) {
-            .delete => try command.delete(self.gpa, doc, own, &self.changes),
-            .delete_backward => try command.deleteBackward(self.gpa, doc, own, &self.changes),
-            .insert => |text| try command.insert(self.gpa, doc, own, text, &self.changes),
-            .move => unreachable,
-        }
+        // Reserve what recording needs before editing, so no edit made can
+        // be left out of the history. Commands never add selections, so
+        // room for as many as there are now is enough for after.
+        try self.history.reserve(self.gpa);
+        var before = try Snapshot.copy(self.gpa, own);
+        var after = Snapshot.reserve(self.gpa, own.items.items.len) catch |err| {
+            before.deinit(self.gpa);
+            return err;
+        };
+
+        self.tx.clear();
+        const result = self.edit(own, cmd);
+        self.follow(id);
+        after.fill(own);
+        self.record(.{ .id = id, .before = before, .after = after });
+        return result;
     }
 
     /// Replace `out` with the highlights in `range`, as `Syntax.highlights`
@@ -197,25 +217,100 @@ pub const Buffer = struct {
         out.clearRetainingCapacity();
     }
 
+    fn edit(self: *Buffer, own: *Selections, cmd: Command) !void {
+        const doc = &self.document;
+        switch (cmd) {
+            .delete => try command.delete(self.gpa, doc, own, &self.tx),
+            .delete_backward => try command.deleteBackward(self.gpa, doc, own, &self.tx),
+            .insert => |text| try command.insert(self.gpa, doc, own, text, &self.tx),
+            .move, .undo, .redo => unreachable,
+        }
+    }
+
+    /// Undo the newest entry that can be undone: its author's selections go
+    /// back to how they were before it, and every other set follows.
+    fn undo(self: *Buffer) !void {
+        if (self.history.position == 0) return;
+        try self.replay(self.history.position - 1, .undo);
+    }
+
+    /// Redo the oldest entry that can be redone: its author's selections go
+    /// back to how they were after it, and every other set follows.
+    fn redo(self: *Buffer) !void {
+        if (self.history.position == self.history.entries.items.len) return;
+        try self.replay(self.history.position, .redo);
+    }
+
+    fn replay(self: *Buffer, index: usize, direction: enum { undo, redo }) !void {
+        // Reserve before editing: room to record a replay that fails
+        // partway, and room to restore the author's selections.
+        try self.history.reserve(self.gpa);
+        const entry = &self.history.entries.items[index];
+        const author = if (entry.author) |*author| author else null;
+        const snapshot = if (author) |a| switch (direction) {
+            .undo => &a.before,
+            .redo => &a.after,
+        } else null;
+        const author_set = if (author) |a| self.selection_sets.getPtr(a.id) else null;
+        if (author_set) |set| try set.items.ensureTotalCapacity(self.gpa, snapshot.?.len);
+
+        self.tx.clear();
+        const result = switch (direction) {
+            .undo => entry.transaction.undo(self.gpa, &self.document, &self.tx),
+            .redo => entry.transaction.redo(self.gpa, &self.document, &self.tx),
+        };
+        result catch |err| {
+            // What was replayed stays, as for a command that fails partway:
+            // every set follows it, and it becomes an entry of its own.
+            self.follow(null);
+            self.record(null);
+            return err;
+        };
+        self.follow(if (author_set != null) author.?.id else null);
+        if (author_set) |set| snapshot.?.restore(set);
+        switch (direction) {
+            .undo => self.history.position -= 1,
+            .redo => self.history.position += 1,
+        }
+        if (self.history.saved == self.history.position) self.document.markSaved();
+    }
+
     fn addFinalLineBreak(self: *Buffer) !void {
         const doc = &self.document;
         if (doc.len() == 0 or doc.rope.byteAt(doc.len() - 1) == '\n') return;
         if (self.syntax != null and doc.len() + 1 > std.math.maxInt(u32)) return error.DocumentTooLarge;
-        self.changes.clearRetainingCapacity();
-        try self.changes.ensureUnusedCapacity(self.gpa, 1);
-        self.changes.appendAssumeCapacity((try doc.insert(doc.len(), "\n")).?);
+        try self.history.reserve(self.gpa);
+        self.tx.clear();
+        try self.tx.insert(self.gpa, doc, doc.len(), "\n");
         self.follow(null);
+        self.record(null);
     }
 
-    /// Pass the last edit's changes to every selection set but `author`'s,
-    /// which the command placed itself, and to the syntax tree.
+    /// Pass the edits in `tx` to every selection set but `author`'s, which
+    /// the command placed itself, and to the syntax tree.
     fn follow(self: *Buffer, author: ?SelectionSetId) void {
         for (self.selection_sets.keys(), self.selection_sets.values()) |id, *set| {
             if (author != null and id == author.?) continue;
-            set.map(&self.document, self.changes.items);
+            set.map(&self.document, self.tx.changes.items);
         }
-        // Edits keep a document with a syntax tree under 4 GiB.
-        if (self.syntax) |*syn| syn.edit(&self.document, self.changes.items) catch unreachable;
+        // Every text in the history fit when it was made, and edits keep a
+        // document with a syntax tree under 4 GiB.
+        if (self.syntax) |*syn| syn.edit(&self.document, self.tx.changes.items) catch unreachable;
+    }
+
+    /// Move the edits in `tx` into the history with `author`, after
+    /// `History.reserve`. Without edits, there is nothing to record.
+    fn record(self: *Buffer, author: ?history.Entry.Author) void {
+        if (self.tx.changes.items.len == 0) {
+            if (author) |a| {
+                var unused = a;
+                unused.before.deinit(self.gpa);
+                unused.after.deinit(self.gpa);
+            }
+            return;
+        }
+        self.history.push(self.gpa, .{ .transaction = self.tx, .author = author });
+        self.tx = .{};
     }
 };
 
@@ -433,4 +528,164 @@ test "Buffer saving keeps permissions and symlinks" {
     const saved = try readBack(tmp.dir, "real.txt");
     defer gpa.free(saved);
     try std.testing.expectEqualStrings("ba\n", saved);
+}
+
+test "Buffer undoes and redoes commands" {
+    const gpa = std.testing.allocator;
+    var grammar = try Grammar.init(gpa, tree_sitter_zig(), zig_highlights);
+    defer grammar.deinit(gpa);
+    var buffer = try Buffer.init(gpa, "abc", &grammar);
+    defer buffer.deinit();
+    const user = try buffer.addSelectionSet(.{ .anchor = 1, .head = 2 });
+    const other = try buffer.addSelectionSet(.{ .anchor = 2, .head = 3 });
+
+    try buffer.run(user, .{ .insert = "x" });
+    try buffer.run(user, .{ .insert = "y" });
+    try buffer.run(user, .delete);
+    try expectText(&buffer.document, "axyc");
+
+    // Each undo gives the user back its cursor from before the command and
+    // maps the other set, which stays on 'c'; the tree follows.
+    try buffer.run(user, .undo);
+    try expectText(&buffer.document, "axybc");
+    try expectSelections(buffer.selectionSet(user), &.{.{ .anchor = 3, .head = 4 }});
+    try expectSelections(buffer.selectionSet(other), &.{.{ .anchor = 4, .head = 5 }});
+    try buffer.run(other, .undo);
+    try buffer.run(user, .undo);
+    try expectText(&buffer.document, "abc");
+    try expectSelections(buffer.selectionSet(user), &.{.{ .anchor = 1, .head = 2 }});
+    try expectSelections(buffer.selectionSet(other), &.{.{ .anchor = 2, .head = 3 }});
+    try std.testing.expectEqual(buffer.document.version, buffer.syntax.?.version);
+
+    // Nothing is left to undo.
+    const version = buffer.document.version;
+    try buffer.run(user, .undo);
+    try std.testing.expectEqual(version, buffer.document.version);
+
+    // Redo gives the user its cursor from after each command.
+    for (0..3) |_| try buffer.run(user, .redo);
+    try expectText(&buffer.document, "axyc");
+    try expectSelections(buffer.selectionSet(user), &.{.{ .anchor = 3, .head = 4 }});
+    try expectSelections(buffer.selectionSet(other), &.{.{ .anchor = 3, .head = 4 }});
+    try std.testing.expectEqual(buffer.document.version, buffer.syntax.?.version);
+
+    // A new edit after an undo discards what could be redone.
+    try buffer.run(user, .undo);
+    try buffer.run(user, .{ .insert = "z" });
+    try buffer.run(user, .redo);
+    try expectText(&buffer.document, "axyzbc");
+}
+
+test "Buffer undo brings back the text deleted at every selection" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "one two three", null);
+    defer buffer.deinit();
+    const id = try buffer.addSelectionSet(.{ .anchor = 0, .head = 3 });
+    try buffer.addSelection(id, .{ .anchor = 8, .head = 13 });
+    try buffer.addSelection(id, .{ .anchor = 7, .head = 4 });
+
+    try buffer.run(id, .delete);
+    try expectText(&buffer.document, "  ");
+    try buffer.run(id, .undo);
+    try expectText(&buffer.document, "one two three");
+    try expectSelections(buffer.selectionSet(id), &.{ .{ .anchor = 0, .head = 3 }, .{ .anchor = 7, .head = 4 }, .{ .anchor = 8, .head = 13 } });
+    try std.testing.expectEqual(1, buffer.selectionSet(id).primary);
+}
+
+test "Buffer knows when undo and redo bring back the saved text" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "a.txt", .data = "a\n" });
+    var buffer = try Buffer.open(gpa, io, tmp.dir, "a.txt", null);
+    defer buffer.deinit();
+    const id = try buffer.addSelectionSet(.{ .anchor = 0, .head = 1 });
+    try buffer.run(id, .{ .insert = "b" });
+    try buffer.save(io);
+    try buffer.run(id, .{ .insert = "c" });
+    try std.testing.expect(buffer.document.dirty);
+
+    try buffer.run(id, .undo);
+    try std.testing.expect(!buffer.document.dirty);
+    try buffer.run(id, .redo);
+    try std.testing.expect(buffer.document.dirty);
+    try buffer.run(id, .undo);
+    try buffer.run(id, .undo);
+    try std.testing.expect(buffer.document.dirty);
+    try buffer.run(id, .redo);
+    try std.testing.expect(!buffer.document.dirty);
+
+    // An edit after undoing past the save discards the saved text for good.
+    try buffer.run(id, .undo);
+    try buffer.run(id, .{ .insert = "d" });
+    try buffer.run(id, .undo);
+    try expectText(&buffer.document, "a\n");
+    try std.testing.expect(buffer.document.dirty);
+    try buffer.run(id, .redo);
+    try std.testing.expect(buffer.document.dirty);
+
+    // The line break saving adds is an undo step of its own.
+    try tmp.dir.writeFile(io, .{ .sub_path = "x.txt", .data = "x" });
+    var unterminated = try Buffer.open(gpa, io, tmp.dir, "x.txt", null);
+    defer unterminated.deinit();
+    const cursor = try unterminated.addSelectionSet(.{ .anchor = 0, .head = 1 });
+    try unterminated.save(io);
+    try unterminated.run(cursor, .undo);
+    try expectText(&unterminated.document, "x");
+    try std.testing.expect(unterminated.document.dirty);
+    try unterminated.run(cursor, .redo);
+    try expectText(&unterminated.document, "x\n");
+    try std.testing.expect(!unterminated.document.dirty);
+}
+
+test "Buffer undo takes back exactly what a failed command or undo did" {
+    const gpa = std.testing.allocator;
+    var grammar = try Grammar.init(gpa, tree_sitter_zig(), zig_highlights);
+    defer grammar.deinit(gpa);
+
+    // Cursors at four offsets, and another set's on 'a' to 'd' right after
+    // them. The long text splits rope leaves as it goes in and comes out.
+    const at = [_]usize{ 100, 900, 1700, 2500 };
+    var text: [3000]u8 = @splat(' ');
+    for (at, "abcd") |offset, mark| text[offset + 1] = mark;
+    const typed: [600]u8 = @splat('x');
+
+    // Fail each allocation in turn of typing at every cursor, then of
+    // undoing it. Once memory is back, undoing everything gives the
+    // original text, selections and tree.
+    for ([_]bool{ false, true }) |fail_undo| {
+        var fail_after: usize = 0;
+        while (true) : (fail_after += 1) {
+            var failing = std.testing.FailingAllocator.init(gpa, .{});
+            var buffer = try Buffer.init(failing.allocator(), &text, &grammar);
+            defer buffer.deinit();
+            const own = try buffer.addSelectionSet(.point(at[0]));
+            const other = try buffer.addSelectionSet(.point(at[0] + 1));
+            for (at[1..]) |offset| {
+                try buffer.addSelection(own, .point(offset));
+                try buffer.addSelection(other, .point(offset + 1));
+            }
+            if (fail_undo) try buffer.run(own, .{ .insert = &typed });
+
+            failing.fail_index = failing.alloc_index + fail_after;
+            const result = buffer.run(own, if (fail_undo) .undo else .{ .insert = &typed });
+            const failed = failing.has_induced_failure;
+            failing.fail_index = std.math.maxInt(usize);
+            if (failed) try std.testing.expectError(error.OutOfMemory, result) else try result;
+
+            while (buffer.history.position > 0) try buffer.run(own, .undo);
+            try expectText(&buffer.document, &text);
+            try std.testing.expectEqual(buffer.document.version, buffer.syntax.?.version);
+            try expectSelections(buffer.selectionSet(own), &.{
+                .{ .anchor = 100, .head = 101 },   .{ .anchor = 900, .head = 901 },
+                .{ .anchor = 1700, .head = 1701 }, .{ .anchor = 2500, .head = 2501 },
+            });
+            for (buffer.selectionSet(other).items.items, "abcd") |theirs, mark| {
+                try std.testing.expectEqual(mark, buffer.document.rope.byteAt(theirs.range().start));
+            }
+            if (!failed) break;
+        }
+    }
 }
