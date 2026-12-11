@@ -764,6 +764,27 @@ test "Buffer replaces selections' text as one undo step" {
     try expectSelections(buffer.selectionSet(id), &.{ .{ .anchor = 0, .head = 1 }, .{ .anchor = 3, .head = 2 } });
 }
 
+test "Buffer keeps other cursors where replaced text was" {
+    const gpa = std.testing.allocator;
+    var buffer = try Buffer.init(gpa, "abcd", null);
+    defer buffer.deinit();
+    // One set selects every character; another has a cursor on 'c' and one
+    // at the end.
+    const each = try buffer.addSelectionSet(.{ .anchor = 0, .head = 1 });
+    for (1..4) |index| try buffer.addSelection(each, .{ .anchor = index, .head = index + 1 });
+    const other = try buffer.addSelectionSet(.{ .anchor = 2, .head = 3 });
+    try buffer.addSelection(other, .point(4));
+
+    try buffer.edit(each, .{ .address = .selection, .text = "X" });
+    try expectText(&buffer.document, "XXXX");
+    try expectSelections(buffer.selectionSet(other), &.{ .{ .anchor = 2, .head = 3 }, .point(4) });
+    try buffer.undo();
+    try expectText(&buffer.document, "abcd");
+    try expectSelections(buffer.selectionSet(other), &.{ .{ .anchor = 2, .head = 3 }, .point(4) });
+    try buffer.redo();
+    try expectSelections(buffer.selectionSet(other), &.{ .{ .anchor = 2, .head = 3 }, .point(4) });
+}
+
 test "Buffer groups a step's edits into one undo" {
     const gpa = std.testing.allocator;
     var buffer = try Buffer.init(gpa, "xy", null);

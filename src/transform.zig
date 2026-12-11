@@ -102,7 +102,7 @@ pub const TextTransform = struct {
 
             const made = tx.changes.items.len;
             tx.replace(gpa, doc, range, self.text) catch |err| switch (err) {
-                error.InvalidUtf8, error.InvalidOffset => unreachable,
+                error.InvalidUtf8, error.InvalidRange => unreachable,
                 else => |e| return e,
             };
             // Of the edits made before, the ones that start in the
@@ -293,11 +293,17 @@ test "replacing a selection's text selects the new text" {
     defer other.deinit(gpa);
     try other.add(gpa, &doc, .{ .anchor = 5, .head = 6 });
     try other.add(gpa, &doc, .{ .anchor = 9, .head = 10 });
+    // Another user's selections that were "one" and that ended where "two "
+    // ended.
+    var ending = try Selections.init(gpa, &doc, .{ .anchor = 0, .head = 3 });
+    defer ending.deinit(gpa);
+    try ending.add(gpa, &doc, .{ .anchor = 6, .head = 8 });
 
     var tx: Transaction = .{};
     defer tx.deinit(gpa);
     try (TextTransform{ .address = .selection, .text = "12345" }).apply(gpa, &doc, &own, &tx);
     other.map(&doc, tx.changes.items);
+    ending.map(&doc, tx.changes.items);
     try expectText(&doc, "12345 1234512345hree");
 
     // Each covers its new text, keeps its direction, and stays apart from
@@ -306,6 +312,9 @@ test "replacing a selection's text selects the new text" {
     // The cursors on replaced characters move to the start of what replaced
     // them; the one on 'h' stays on it.
     try expectSelections(other, &.{ .{ .anchor = 0, .head = 1 }, .{ .anchor = 6, .head = 7 }, .{ .anchor = 16, .head = 17 } }, 2);
+    // An end at the end of replaced text goes to the end of what replaced
+    // it, so both now end after the new text.
+    try expectSelections(ending, &.{ .{ .anchor = 0, .head = 5 }, .{ .anchor = 6, .head = 11 } }, 1);
 }
 
 test "insert keeps what it typed when allocation fails" {
@@ -375,7 +384,7 @@ fn applyReference(self: TextTransform, gpa: Allocator, doc: *Document, selection
 
         const made = tx.changes.items.len;
         tx.replace(gpa, doc, range, self.text) catch |err| switch (err) {
-            error.InvalidUtf8, error.InvalidOffset => unreachable,
+            error.InvalidUtf8, error.InvalidRange => unreachable,
             else => |e| return e,
         };
         var placed = own;

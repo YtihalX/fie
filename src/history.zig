@@ -10,14 +10,14 @@ const Selection = selection.Selection;
 const Selections = selection.Selections;
 const SelectionSetId = @import("buffer.zig").SelectionSetId;
 
-/// The edits of one text transform, each with the text it removed or
+/// The edits of one text transform, each with the text it removed and
 /// inserted, so they can be undone and redone. Text transforms edit
 /// through it instead of calling `Document` directly.
 pub const Transaction = struct {
-    /// One per edit, in the order made; each is a pure insert or delete.
+    /// One per edit, in the order made.
     changes: std.ArrayList(Change) = .empty,
-    /// Each edit's text, in order: the bytes a delete removed or an insert
-    /// added.
+    /// Each edit's text, in order: the bytes it removed, then the bytes it
+    /// inserted. Their lengths come from its change.
     text: std.ArrayList(u8) = .empty,
 
     pub fn deinit(self: *Transaction, gpa: Allocator) void {
@@ -31,46 +31,21 @@ pub const Transaction = struct {
         self.text.clearRetainingCapacity();
     }
 
-    /// Insert as `Document.insert` does and record the edit. When it fails,
-    /// neither the document nor the transaction changes.
-    pub fn insert(self: *Transaction, gpa: Allocator, doc: *Document, at: ByteOffset, text: []const u8) !void {
+    /// Replace as `Document.replace` does and record the edit with the text
+    /// it removes and inserts. `range` must lie within the text. When it
+    /// fails, neither the document nor the transaction changes.
+    pub fn replace(self: *Transaction, gpa: Allocator, doc: *Document, range: Range, text: []const u8) !void {
+        std.debug.assert(range.start <= range.end and range.end <= doc.len());
+        const removed = range.end - range.start;
         try self.changes.ensureUnusedCapacity(gpa, 1);
-        try self.text.ensureUnusedCapacity(gpa, text.len);
-        const change = try doc.insert(at, text) orelse return;
+        try self.text.ensureUnusedCapacity(gpa, removed + text.len);
+        // Copy the removed text while it still exists; it counts only once
+        // replaced.
+        doc.rope.copyRange(range.start, self.text.unusedCapacitySlice()[0..removed]);
+        const change = try doc.replace(range, text) orelse return;
+        self.text.items.len += removed;
         self.text.appendSliceAssumeCapacity(text);
         self.changes.appendAssumeCapacity(change);
-    }
-
-    /// Delete as `Document.delete` does and record the edit with the text it
-    /// removes. `range` must lie within the text. When it fails, neither the
-    /// document nor the transaction changes.
-    pub fn delete(self: *Transaction, gpa: Allocator, doc: *Document, range: Range) !void {
-        std.debug.assert(range.start <= range.end and range.end <= doc.len());
-        const len = range.end - range.start;
-        try self.changes.ensureUnusedCapacity(gpa, 1);
-        try self.text.ensureUnusedCapacity(gpa, len);
-        // Copy the text while it still exists; it counts only once deleted.
-        doc.rope.copyRange(range.start, self.text.unusedCapacitySlice()[0..len]);
-        const change = try doc.delete(range) orelse return;
-        self.text.items.len += len;
-        self.changes.appendAssumeCapacity(change);
-    }
-
-    /// Replace `range`, which must lie within the text at code-point
-    /// boundaries, with `text`: an insert at its end, then a delete of it,
-    /// both recorded. An empty range only inserts and empty text only
-    /// deletes. When it fails, neither the document nor the transaction
-    /// changes.
-    pub fn replace(self: *Transaction, gpa: Allocator, doc: *Document, range: Range, text: []const u8) !void {
-        if (range.start == range.end) return self.insert(gpa, doc, range.start, text);
-        if (text.len == 0) return self.delete(gpa, doc, range);
-        if (doc.version > std.math.maxInt(u64) - 2) return error.VersionOverflow;
-        try self.changes.ensureUnusedCapacity(gpa, 2);
-        try self.text.ensureUnusedCapacity(gpa, text.len + range.end - range.start);
-        // Only the insert can fail, so it goes first; the delete then has
-        // its room and version reserved.
-        try self.insert(gpa, doc, range.end, text);
-        self.delete(gpa, doc, range) catch unreachable;
     }
 
     /// Undo `self`'s edits in `doc`, which must be as they left it, newest
@@ -82,14 +57,10 @@ pub const Transaction = struct {
         while (index > 0) {
             index -= 1;
             const change = self.changes.items[index];
-            if (change.new_end > change.start) {
-                end -= change.new_end - change.start;
-                try expectValid(out.delete(gpa, doc, .{ .start = change.start, .end = change.new_end }));
-            } else {
-                const len = change.old_end - change.start;
-                end -= len;
-                try expectValid(out.insert(gpa, doc, change.start, self.text.items[end..][0..len]));
-            }
+            const removed = change.old_end - change.start;
+            end -= removed + (change.new_end - change.start);
+            const range: Range = .{ .start = change.start, .end = change.new_end };
+            try expectValid(out.replace(gpa, doc, range, self.text.items[end..][0..removed]));
         }
     }
 
@@ -99,14 +70,11 @@ pub const Transaction = struct {
     pub fn redo(self: *const Transaction, gpa: Allocator, doc: *Document, out: *Transaction) error{ OutOfMemory, VersionOverflow }!void {
         var start: usize = 0;
         for (self.changes.items) |change| {
-            if (change.new_end > change.start) {
-                const len = change.new_end - change.start;
-                try expectValid(out.insert(gpa, doc, change.start, self.text.items[start..][0..len]));
-                start += len;
-            } else {
-                try expectValid(out.delete(gpa, doc, .{ .start = change.start, .end = change.old_end }));
-                start += change.old_end - change.start;
-            }
+            const removed = change.old_end - change.start;
+            const inserted = change.new_end - change.start;
+            const range: Range = .{ .start = change.start, .end = change.old_end };
+            try expectValid(out.replace(gpa, doc, range, self.text.items[start + removed ..][0..inserted]));
+            start += removed + inserted;
         }
     }
 
@@ -256,15 +224,17 @@ test "Transaction undoes and redoes its edits" {
     var doc = try Document.init("hello world", gpa);
     defer doc.deinit();
 
-    // Back to front, as a text transform edits: replace "world", then "hello".
+    // Back to front, as a text transform edits: replace "world", delete the
+    // space, replace "hello", then insert at the start.
     var tx: Transaction = .{};
     defer tx.deinit(gpa);
-    try tx.delete(gpa, &doc, .{ .start = 6, .end = 11 });
-    try tx.insert(gpa, &doc, 6, "zig");
-    try tx.delete(gpa, &doc, .{ .start = 0, .end = 5 });
-    try tx.insert(gpa, &doc, 0, "hi");
-    try expectText(&doc, "hi zig");
-    try std.testing.expectEqualStrings("worldzighellohi", tx.text.items);
+    try tx.replace(gpa, &doc, .{ .start = 6, .end = 11 }, "zig");
+    try tx.replace(gpa, &doc, .{ .start = 5, .end = 6 }, "");
+    try tx.replace(gpa, &doc, .{ .start = 0, .end = 5 }, "hi");
+    try tx.replace(gpa, &doc, .{ .start = 0, .end = 0 }, "> ");
+    try expectText(&doc, "> hizig");
+    try std.testing.expectEqual(4, tx.changes.items.len);
+    try std.testing.expectEqualStrings("worldzig hellohi> ", tx.text.items);
 
     var out: Transaction = .{};
     defer out.deinit(gpa);
@@ -274,7 +244,13 @@ test "Transaction undoes and redoes its edits" {
 
     out.clear();
     try tx.redo(gpa, &doc, &out);
-    try expectText(&doc, "hi zig");
+    try expectText(&doc, "> hizig");
+    // Redo makes the same edits at the same offsets.
+    for (tx.changes.items, out.changes.items) |made, redone| {
+        try std.testing.expectEqual(made.start, redone.start);
+        try std.testing.expectEqual(made.old_end, redone.old_end);
+        try std.testing.expectEqual(made.new_end, redone.new_end);
+    }
     try std.testing.expectEqual(12, doc.version);
 }
 
@@ -284,8 +260,7 @@ test "Transaction records nothing for an empty edit" {
     defer doc.deinit();
     var tx: Transaction = .{};
     defer tx.deinit(gpa);
-    try tx.delete(gpa, &doc, .{ .start = 1, .end = 1 });
-    try tx.insert(gpa, &doc, 1, "");
+    try tx.replace(gpa, &doc, .{ .start = 1, .end = 1 }, "");
     try std.testing.expectEqual(0, tx.changes.items.len);
     try std.testing.expectEqual(0, tx.text.items.len);
 }

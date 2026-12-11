@@ -83,10 +83,12 @@ pub const Selection = struct {
         return self.putCursor(doc, target, extend);
     }
 
-    /// The selection after `change`, an edit it didn't make. An empty
-    /// selection stays before text inserted at it. A non-empty one, such as a
-    /// block cursor, doesn't grow from text inserted at its edges, so a block
-    /// cursor stays on its character. Direction is kept.
+    /// The selection after `change`, an edit it didn't make. An offset in
+    /// removed text moves to the start of what replaced it, and one at the
+    /// end of removed text to the end of what replaced it. At a pure
+    /// insertion point, an empty selection stays before the new text, and a
+    /// non-empty one, such as a block cursor, doesn't grow from it, so a
+    /// block cursor stays on its character. Direction is kept.
     pub fn map(self: Selection, change: Change) Selection {
         if (self.isEmpty()) return point(mapOffset(self.head, change, .before));
         // The start maps past text inserted at it and the end before it.
@@ -132,19 +134,18 @@ fn previousOf(doc: *const Document, offset: ByteOffset) ByteOffset {
 /// Where an offset at an insertion point goes: before or after the text.
 const Bias = enum { before, after };
 
-/// Map `offset` through `change`, which `Document` makes either a pure
-/// insertion or a pure deletion. An offset in deleted text, or at either end
-/// of it, moves to the start of the deletion.
+/// Map `offset` through `change`. An offset before the change stays, and so
+/// does one at the start of text it removes; one inside removed text moves
+/// to the change's start, and one at or after its end shifts by the length
+/// difference. At a pure insertion point, `bias` decides.
 fn mapOffset(offset: ByteOffset, change: Change, bias: Bias) ByteOffset {
-    std.debug.assert(change.old_end == change.start or change.new_end == change.start);
     if (offset < change.start) return offset;
-    if (offset > change.old_end) return offset - change.old_end + change.new_end;
-    // A deletion has `new_end == start`, so only an insertion point depends
-    // on the bias.
-    return switch (bias) {
+    if (change.old_end == change.start and offset == change.start) return switch (bias) {
         .before => change.start,
         .after => change.new_end,
     };
+    if (offset < change.old_end) return change.start;
+    return offset - change.old_end + change.new_end;
 }
 
 /// One or more selections over one document, sorted by start, none
@@ -291,26 +292,30 @@ fn shifted(selection: Selection, by: usize) Selection {
 /// For each selection, changes after it don't move it, and changes that
 /// overlap it are mapped one by one; every change before it shifts it by its
 /// length difference, except that an empty selection at the end of the
-/// change just before it stays before text inserted there and so moves to
-/// the start of the chain of touching changes that ends there.
+/// change just before it stays before text a pure insertion puts there, and
+/// then moves on through the changes touching it from the front.
 fn mapBackToFront(items: []Selection, run: []const Change) void {
     // `before` changes, from the front, lie at or before the current
     // selection's start; `shift` sums their length differences.
     var before: usize = 0;
     var shift: usize = 0;
-    // The touching chain ending at the last of them: its start, and the sum
-    // of the length differences before it.
-    var chain_start: ByteOffset = 0;
-    var chain_shift: usize = 0;
+    // Where an empty selection at the end of the last of them ends up.
+    var at_end: ByteOffset = 0;
     for (items) |*selection| {
         const range = selection.range();
         while (before < run.len) : (before += 1) {
             const change = run[run.len - 1 - before];
             if (change.old_end > range.start) break;
-            if (before == 0 or run[run.len - before].old_end != change.start) {
-                chain_start = change.start;
-                chain_shift = shift;
-            }
+            // Text that replaced removed text puts it after the new text,
+            // past every change before. A pure insertion keeps it at the
+            // start and a pure deletion moves it there, where a change
+            // ending at that start takes it on.
+            at_end = if (change.old_end > change.start and change.new_end > change.start)
+                change.new_end +% shift
+            else if (before > 0 and run[run.len - before].old_end == change.start)
+                at_end
+            else
+                change.start +% shift;
             shift +%= lengthDifference(change);
         }
         var overlapping = before;
@@ -318,7 +323,7 @@ fn mapBackToFront(items: []Selection, run: []const Change) void {
         var mapped = selection.*;
         for (run[run.len - overlapping .. run.len - before]) |change| mapped = mapped.map(change);
         selection.* = if (mapped.isEmpty() and before > 0 and run[run.len - before].old_end == mapped.head)
-            .point(chain_start +% chain_shift)
+            .point(at_end)
         else
             shifted(mapped, shift);
     }
@@ -391,6 +396,30 @@ test "Selection keeps text inserted at its edges outside" {
     const at_end = (try doc.insert(9, "cd")).?;
     try std.testing.expectEqual(Selection{ .anchor = 6, .head = 9 }, (Selection{ .anchor = 6, .head = 9 }).map(at_end));
     try std.testing.expectEqual(Selection{ .anchor = 9, .head = 6 }, (Selection{ .anchor = 9, .head = 6 }).map(at_end));
+}
+
+test "Selection maps offsets through a replacement" {
+    var doc = try Document.init("0123456789", std.testing.allocator);
+    defer doc.deinit();
+    // "345" becomes "abcde".
+    const change = (try doc.replace(.{ .start = 3, .end = 6 }, "abcde")).?;
+
+    // Before, at the start of, inside, at the end of, and after the
+    // replaced bytes.
+    try std.testing.expectEqual(Selection.point(2), Selection.point(2).map(change));
+    try std.testing.expectEqual(Selection.point(3), Selection.point(3).map(change));
+    try std.testing.expectEqual(Selection.point(3), Selection.point(4).map(change));
+    try std.testing.expectEqual(Selection.point(8), Selection.point(6).map(change));
+    try std.testing.expectEqual(Selection.point(10), Selection.point(8).map(change));
+    // Selections ending where it starts, or starting where it ends, stay
+    // outside the new text, in either direction.
+    try std.testing.expectEqual(Selection{ .anchor = 1, .head = 3 }, (Selection{ .anchor = 1, .head = 3 }).map(change));
+    try std.testing.expectEqual(Selection{ .anchor = 3, .head = 1 }, (Selection{ .anchor = 3, .head = 1 }).map(change));
+    try std.testing.expectEqual(Selection{ .anchor = 8, .head = 11 }, (Selection{ .anchor = 6, .head = 9 }).map(change));
+    try std.testing.expectEqual(Selection{ .anchor = 11, .head = 8 }, (Selection{ .anchor = 9, .head = 6 }).map(change));
+    // The replaced selection covers the new text.
+    try std.testing.expectEqual(Selection{ .anchor = 3, .head = 8 }, (Selection{ .anchor = 3, .head = 6 }).map(change));
+    try std.testing.expectEqual(Selection{ .anchor = 8, .head = 3 }, (Selection{ .anchor = 6, .head = 3 }).map(change));
 }
 
 test "Selection extends keeping the anchor's character selected" {

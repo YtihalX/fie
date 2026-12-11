@@ -70,12 +70,14 @@ The implementation and tests live together in
 - **Edits keep the text valid UTF-8.** Offsets are bytes and ranges are
   half-open. Initial and inserted text must be valid UTF-8, and every
   offset must fall on a code-point boundary.
-- **Only nonempty edits are changes.** A valid empty insert or delete
-  returns `null`. A nonempty edit advances `version` once, sets `dirty`,
-  and returns a `Change`. `Change` gives the edit's start, old end and new
-  end both as byte offsets and as points, the six values a Tree-sitter edit
-  takes. It records the old end's point because a delete removes the text
-  needed to compute it afterwards. `Change` carries no text.
+- **One edit replaces a range.** `replace` swaps a range for new text in
+  one edit; `insert` replaces an empty range and `delete` replaces with no
+  text. An empty range with no text returns `null`. Any other edit
+  advances `version` once, sets `dirty`, and returns a `Change`. `Change`
+  gives the edit's start, old end and new end both as byte offsets and as
+  points, the six values a Tree-sitter edit takes. It records the old end's
+  point because removed text is needed to compute it afterwards. `Change`
+  carries no text.
 - **Failed edits leave the document unchanged.** This includes allocation
   failure and version overflow.
 - **Slices are copies.** `slice` allocates with the caller's allocator, and
@@ -163,10 +165,13 @@ The implementation and tests live together in
   and every `Change` must be mapped through all of them.
 - **Selections follow edits they didn't make.** `map` takes one edit's
   changes and maps every offset through each in order. It leaves offsets
-  before an edit alone and shifts the ones after it. An offset in deleted
-  text moves to the deletion's start. An empty selection stays before text
-  inserted at it, and a non-empty one never grows from text inserted at its
-  edges, so a block cursor stays on its character. Direction is kept.
+  before an edit alone, and the start of removed text too, and shifts
+  offsets at or after the end of removed text, so a selection that ended
+  where replaced text ended now ends after the new text. An offset inside
+  removed text moves to the start of what replaced it. At a pure insertion
+  point, an empty selection stays before the inserted text, and a non-empty
+  one never grows from text inserted at its edges, so a block cursor stays
+  on its character. Direction is kept.
   Widening and merging run once, after the last change. The text transform
   that made the edits places its own selections itself.
 - **Mapping takes time linear in selections and changes** for each run of
@@ -214,11 +219,11 @@ The implementation and tests live together in
   nothing.
 - **Edits go back to front.** An edit only shifts text after it, so each
   address uses its selection's offsets as they were; addresses must not
-  overlap. A replacement of non-empty text is recorded as an insert at its
-  end, then a delete of it, through a `Transaction`, which records each
-  edit's `Change` and the text it removed or inserted. `Buffer` passes the
-  changes to everything else that follows the document: other `Selections`
-  through `map`, and `Syntax` through `edit`, which reparses once per edit.
+  overlap. Each replacement is one edit through a `Transaction`, which
+  records each edit's `Change` and the text it removed and inserted.
+  `Buffer` passes the changes to everything else that follows the
+  document: other `Selections` through `map`, and `Syntax` through `edit`,
+  which reparses once per edit.
 - **Each selection keeps its own text.** For its own replacement, offsets
   after the replaced range shift, offsets at or before its start stay, and
   offsets inside it move to the end of the new text. Other selections'

@@ -11,11 +11,11 @@ pub const Range = struct {
 };
 
 /// One applied edit: `[start, old_end)` before the edit became
-/// `[start, new_end)` after it. The points give the same three offsets as
-/// rows and byte columns: `start_point` and `old_end_point` in the text
-/// before the edit, `new_end_point` in the text after it. A delete's
-/// `old_end_point` can't be recovered once its text is gone, so the edit
-/// records it.
+/// `[start, new_end)` after it. An edit may remove text, insert text, or
+/// both. The points give the same three offsets as rows and byte columns:
+/// `start_point` and `old_end_point` in the text before the edit,
+/// `new_end_point` in the text after it. Removed text's `old_end_point`
+/// can't be recovered once the text is gone, so the edit records it.
 pub const Change = struct {
     start: ByteOffset,
     old_end: ByteOffset,
@@ -67,43 +67,40 @@ pub const Document = struct {
     pub fn insert(self: *Document, offset: ByteOffset, text: []const u8) !?Change {
         if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
         if (!self.isBoundary(offset)) return error.InvalidOffset;
-        if (text.len == 0) return null;
-
-        const version = std.math.add(u64, self.version, 1) catch return error.VersionOverflow;
-        const start_point = self.rope.offsetToPoint(offset);
-        try self.rope.insert(offset, text);
-        self.version = version;
-        self.dirty = true;
-        return .{
-            .start = offset,
-            .old_end = offset,
-            .new_end = offset + text.len,
-            .start_point = start_point,
-            .old_end_point = start_point,
-            .new_end_point = self.rope.offsetToPoint(offset + text.len),
-            .version = version,
-        };
+        return self.replace(.{ .start = offset, .end = offset }, text);
     }
 
     /// Delete a range whose endpoints are code-point boundaries. An empty
     /// range changes nothing and returns `null`.
     pub fn delete(self: *Document, range: Range) !?Change {
+        return self.replace(range, "");
+    }
+
+    /// Replace a range whose endpoints are code-point boundaries with valid
+    /// UTF-8, as one edit. An empty range and empty text change nothing and
+    /// return `null`. When it fails, the document doesn't change.
+    pub fn replace(self: *Document, range: Range, text: []const u8) !?Change {
+        if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidUtf8;
         try self.checkRange(range);
-        if (range.start == range.end) return null;
+        if (range.start == range.end and text.len == 0) return null;
 
         const version = std.math.add(u64, self.version, 1) catch return error.VersionOverflow;
         const start_point = self.rope.offsetToPoint(range.start);
         const old_end_point = self.rope.offsetToPoint(range.end);
-        self.rope.deleteRange(range.start, range.end);
+        // Only the insert can fail, so it goes first, after the text it
+        // replaces.
+        if (text.len > 0) try self.rope.insert(range.end, text);
+        if (range.end > range.start) self.rope.deleteRange(range.start, range.end);
         self.version = version;
         self.dirty = true;
+        const new_end = range.start + text.len;
         return .{
             .start = range.start,
             .old_end = range.end,
-            .new_end = range.start,
+            .new_end = new_end,
             .start_point = start_point,
             .old_end_point = old_end_point,
-            .new_end_point = start_point,
+            .new_end_point = self.rope.offsetToPoint(new_end),
             .version = version,
         };
     }
@@ -220,12 +217,22 @@ test "Document edits report byte spans and advance the version" {
         .new_end_point = .{ .row = 0, .column = 1 },
         .version = 2,
     }), try doc.delete(.{ .start = 1, .end = 3 }));
-    try std.testing.expectEqual(@as(u64, 2), doc.version);
+    // "llo" becomes "ey\n": one edit, one version.
+    try std.testing.expectEqual(@as(?Change, .{
+        .start = 1,
+        .old_end = 4,
+        .new_end = 4,
+        .start_point = .{ .row = 0, .column = 1 },
+        .old_end_point = .{ .row = 0, .column = 4 },
+        .new_end_point = .{ .row = 1, .column = 0 },
+        .version = 3,
+    }), try doc.replace(.{ .start = 1, .end = 4 }, "ey\n"));
+    try std.testing.expectEqual(@as(u64, 3), doc.version);
     try std.testing.expect(doc.dirty);
 
     const text = try doc.slice(.{ .start = 0, .end = doc.len() }, std.testing.allocator);
     defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings("hllo wörld", text);
+    try std.testing.expectEqualStrings("hey\n wörld", text);
 }
 
 test "Document reports the points of each edit" {
@@ -261,14 +268,18 @@ test "Document rejects invalid edits and ignores empty ones" {
     try std.testing.expectError(error.InvalidRange, doc.delete(.{ .start = 3, .end = 1 }));
     try std.testing.expectError(error.InvalidRange, doc.delete(.{ .start = 0, .end = 4 }));
     try std.testing.expectError(error.InvalidRange, doc.slice(.{ .start = 2, .end = 3 }, std.testing.allocator));
+    try std.testing.expectError(error.InvalidUtf8, doc.replace(.{ .start = 0, .end = 1 }, "\xc3"));
+    try std.testing.expectError(error.InvalidRange, doc.replace(.{ .start = 0, .end = 2 }, "x"));
 
     try std.testing.expectEqual(@as(?Change, null), try doc.insert(3, ""));
     try std.testing.expectEqual(@as(?Change, null), try doc.delete(.{ .start = 1, .end = 1 }));
+    try std.testing.expectEqual(@as(?Change, null), try doc.replace(.{ .start = 1, .end = 1 }, ""));
     try std.testing.expectEqual(@as(u64, 0), doc.version);
 
     doc.version = std.math.maxInt(u64);
     try std.testing.expectError(error.VersionOverflow, doc.insert(0, "x"));
     try std.testing.expectError(error.VersionOverflow, doc.delete(.{ .start = 0, .end = 1 }));
+    try std.testing.expectError(error.VersionOverflow, doc.replace(.{ .start = 0, .end = 1 }, "x"));
     try std.testing.expectEqual(std.math.maxInt(u64), doc.version);
     try std.testing.expect(!doc.dirty);
 
@@ -285,7 +296,8 @@ test "Document keeps its state when allocation fails" {
             var doc = try Document.init(original, alloc);
             defer doc.deinit();
 
-            _ = doc.insert("prefix\n".len, &pasted) catch |err| {
+            // Replacing "prefix" keeps it when the new text can't be added.
+            _ = doc.replace(.{ .start = 0, .end = "prefix".len }, &pasted) catch |err| {
                 try std.testing.expectEqual(@as(u64, 0), doc.version);
                 try std.testing.expect(!doc.dirty);
                 const text = try doc.slice(.{ .start = 0, .end = doc.len() }, std.testing.allocator);
