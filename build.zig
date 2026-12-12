@@ -170,7 +170,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
-    const fmt_paths = b.pathList(&.{ "build.zig", "build.zig.zon", "src" });
+    const fmt_paths = b.pathList(&.{ "build.zig", "build.zig.zon", "src", "tools" });
     const fmt_cmd = b.addFmt(.{ .paths = fmt_paths });
     b.step("fmt", "Format the sources").dependOn(&fmt_cmd.step);
     b.getInstallStep().dependOn(&fmt_cmd.step);

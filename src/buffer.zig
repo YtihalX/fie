@@ -18,6 +18,7 @@ const Transaction = history.Transaction;
 const History = history.History;
 const Snapshot = history.Snapshot;
 const file = @import("file.zig");
+const width = @import("width.zig");
 
 /// One selection set in a `Buffer`. Ids are never reused.
 pub const SelectionSetId = enum(u32) { _ };
@@ -54,6 +55,9 @@ pub const Buffer = struct {
     location: ?Location,
     /// The line ending of the file, which `save` writes back.
     line_ending: file.LineEnding,
+    /// The columns a tab runs to multiples of, at least 1; moves up and down
+    /// measure columns with it.
+    tab_width: u8 = width.default_tab_width,
 
     pub const Location = struct {
         /// Borrowed; it must stay open while the buffer can save.
@@ -252,7 +256,7 @@ pub const Buffer = struct {
     /// Apply `selection_transform` to the selection set `id` alone; the
     /// text, the history and every other set stay as they are.
     pub fn select(self: *Buffer, id: SelectionSetId, selection_transform: SelectionTransform) void {
-        selection_transform.apply(&self.document, &self.selection_sets.getPtr(id).?.selections);
+        selection_transform.apply(&self.document, self.tab_width, &self.selection_sets.getPtr(id).?.selections);
     }
 
     /// Replace `out` with the highlights in `range`, as `Syntax.highlights`

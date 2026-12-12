@@ -18,6 +18,8 @@ pub const Key = struct {
         tab,
         left,
         right,
+        up,
+        down,
         home,
         end,
     };

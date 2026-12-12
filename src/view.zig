@@ -126,10 +126,10 @@ pub const View = struct {
         }
     }
 
-    /// Carry out `action`. Moves by characters or words and line selection
-    /// multiply by `count`, undo and redo repeat, paste and replace repeat
-    /// each value, and `await_register` keeps it for the next key; other
-    /// actions ignore it.
+    /// Carry out `action`. Moves by characters, lines or words and line
+    /// selection multiply by `count`, undo and redo repeat, paste and
+    /// replace repeat each value, and `await_register` keeps it for the next
+    /// key; other actions ignore it.
     pub fn perform(self: *View, act: Action, count: ?usize) !void {
         const times = count orelse 1;
         switch (act) {
@@ -328,8 +328,8 @@ const Repeated = struct {
 };
 
 /// Press keys written as text: characters stand for themselves, and
-/// `<esc>`, `<ret>`, `<bs>`, `<tab>`, `<left>`, `<right>`, `<home>`, `<end>`,
-/// `<C-x>` and `<A-x>` for the other keys.
+/// `<esc>`, `<ret>`, `<bs>`, `<tab>`, `<left>`, `<right>`, `<up>`, `<down>`,
+/// `<home>`, `<end>`, `<C-x>` and `<A-x>` for the other keys.
 fn press(view: *View, keys: []const u8) !void {
     var index: usize = 0;
     while (index < keys.len) {
@@ -353,6 +353,10 @@ fn press(view: *View, keys: []const u8) !void {
                 .{ .code = .left }
             else if (std.mem.eql(u8, name, "right"))
                 .{ .code = .right }
+            else if (std.mem.eql(u8, name, "up"))
+                .{ .code = .up }
+            else if (std.mem.eql(u8, name, "down"))
+                .{ .code = .down }
             else if (std.mem.eql(u8, name, "home"))
                 .{ .code = .home }
             else if (std.mem.eql(u8, name, "end"))
@@ -748,6 +752,38 @@ test "View types special keys and any character in insert mode" {
     try expectText(&buffer, "3dé\n\tzax");
     try view.handle(.{ .code = .{ .char = 'q' }, .alt = true });
     try expectText(&buffer, "3dé\n\tzax");
+}
+
+test "View moves up and down a line" {
+    const gpa = std.testing.allocator;
+    // A tab from column 2 to 4, wide characters, and a short line: 'd' at
+    // 4, 語 at 12, the line break after "hi" at 19, and '5' at 25.
+    var buffer = try Buffer.init(gpa, "ab\tcd\n日本語x\nhi\n0123456789", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 4, .head = 5 }, &keymap.default, &registers);
+    defer view.deinit();
+
+    // Column 5 all the way down, past the short line, and back up.
+    try press(&view, "j");
+    try expectSelections(&view, &.{.{ .anchor = 12, .head = 15, .goal = 5 }});
+    try press(&view, "<down>");
+    try expectSelections(&view, &.{.{ .anchor = 19, .head = 20, .goal = 5 }});
+    try press(&view, "j");
+    try expectSelections(&view, &.{.{ .anchor = 25, .head = 26, .goal = 5 }});
+    // A count multiplies.
+    try press(&view, "2k");
+    try expectSelections(&view, &.{.{ .anchor = 12, .head = 15, .goal = 5 }});
+    try press(&view, "<up>");
+    try expectSelections(&view, &.{.{ .anchor = 4, .head = 5, .goal = 5 }});
+    // Select mode extends.
+    try press(&view, "vj<esc>");
+    try expectSelections(&view, &.{.{ .anchor = 4, .head = 15, .goal = 5 }});
+    // Insert mode moves with Up and Down: `i` puts the cursor on 'd', Down
+    // moves it onto 語, and typing goes before it.
+    try press(&view, "i<down>Z<esc>");
+    try expectText(&buffer, "ab\tcd\n日本Z語x\nhi\n0123456789");
 }
 
 test "View splits an insert session where another set edits" {

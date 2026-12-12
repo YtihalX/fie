@@ -12,6 +12,7 @@ pub const action = @import("action.zig");
 pub const keymap = @import("keymap.zig");
 pub const view = @import("view.zig");
 pub const register = @import("register.zig");
+pub const width = @import("width.zig");
 const std = @import("std");
 
 test {
@@ -29,4 +30,5 @@ test {
     _ = keymap;
     _ = view;
     _ = register;
+    _ = width;
 }
