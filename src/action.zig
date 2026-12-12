@@ -43,4 +43,9 @@ pub const ViewAction = union(enum) {
     /// Take the next key's character as the register for the next key's
     /// actions.
     await_register,
+    /// Make every selection take in the character after it, so insert mode
+    /// types after its text; leaving insert mode gives the character back.
+    /// A non-empty last selection that ends the text first gets a line break
+    /// after it to take in.
+    append,
 };

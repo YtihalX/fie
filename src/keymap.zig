@@ -46,8 +46,12 @@ fn bind(key: Key, actions: []const Action) Binding {
     return .{ .key = key, .then = .{ .actions = actions } };
 }
 
+fn moving(comptime motion: Motion, comptime extend: bool) Action {
+    return .{ .selections = .{ .move = .{ .motion = motion, .extend = extend } } };
+}
+
 fn move(comptime motion: Motion, comptime extend: bool) []const Action {
-    return &.{.{ .selections = .{ .move = .{ .motion = motion, .extend = extend } } }};
+    return &.{moving(motion, extend)};
 }
 
 fn select(comptime selection_transform: SelectionTransform) []const Action {
@@ -91,6 +95,23 @@ fn motions(comptime extend: bool) []const Binding {
     };
 }
 
+/// The ways into insert mode, as in Helix; `I` and `A` extend in select
+/// mode. Insert mode types at the block cursor: `i` puts it on each
+/// selection's first character, `a` just past its text, `I` on its line's
+/// first non-blank character, `A` on its line's line break, and `o` and `O`
+/// on a new line below or above. Entering insert first opens the undo step
+/// the edits then join.
+fn inserts(comptime extend: bool) []const Binding {
+    return &.{
+        bind(.char('i'), &.{ .{ .selections = .face_backward }, enter(.insert) }),
+        bind(.char('a'), &.{ enter(.insert), .{ .view = .append } }),
+        bind(.char('I'), &.{ moving(.first_non_blank_or_line_start, extend), enter(.insert) }),
+        bind(.char('A'), &.{ moving(.line_break, extend), enter(.insert) }),
+        bind(.char('o'), &.{ enter(.insert), edit(.{ .address = .next_line, .text = .{ .one = "\n" }, .placement = .select_inserted }) }),
+        bind(.char('O'), &.{ enter(.insert), edit(.{ .address = .line_start, .text = .{ .one = "\n" }, .placement = .select_inserted }) }),
+    };
+}
+
 const yank: Action = .{ .registers = .yank };
 
 /// Bindings normal and select mode share.
@@ -100,7 +121,6 @@ const shared: []const Binding = &.{
     bind(.char('c'), &.{ yank, enter(.insert), edit(.delete) }),
     bind(.altChar('c'), &.{ enter(.insert), edit(.delete) }),
     bind(.char('"'), &.{.{ .view = .await_register }}),
-    bind(.char('i'), &.{enter(.insert)}),
     bind(.char('u'), &.{.{ .buffer = .undo }}),
     bind(.char('U'), &.{.{ .buffer = .redo }}),
     bind(.char('x'), select(.{ .select_lines = 1 })),
@@ -112,7 +132,7 @@ const shared: []const Binding = &.{
 /// Helix's keys for what fie can do so far. In insert mode, characters the
 /// table doesn't bind are typed.
 pub const default: Keymap = .{
-    .normal = motions(false) ++ shared ++ &[_]Binding{
+    .normal = motions(false) ++ inserts(false) ++ shared ++ &[_]Binding{
         bind(.char('d'), &.{ yank, edit(.delete) }),
         bind(.altChar('d'), &.{edit(.delete)}),
         bind(.char('y'), &.{yank}),
@@ -123,7 +143,7 @@ pub const default: Keymap = .{
     },
     // As in Helix, yanking, deleting, pasting and replacing leave select
     // mode.
-    .select = motions(true) ++ shared ++ &[_]Binding{
+    .select = motions(true) ++ inserts(true) ++ shared ++ &[_]Binding{
         bind(.char('d'), &.{ yank, edit(.delete), enter(.normal) }),
         bind(.altChar('d'), &.{ edit(.delete), enter(.normal) }),
         bind(.char('y'), &.{ yank, enter(.normal) }),
@@ -136,9 +156,9 @@ pub const default: Keymap = .{
     .insert = &.{
         bind(escape, &.{enter(.normal)}),
         bind(.ctrlChar('s'), &.{.{ .view = .checkpoint }}),
-        bind(.{ .code = .backspace }, &.{edit(.delete_backward)}),
-        bind(.{ .code = .enter }, &.{edit(.insert("\n"))}),
-        bind(.{ .code = .tab }, &.{edit(.insert("\t"))}),
+        bind(.{ .code = .backspace }, &.{edit(.backspace)}),
+        bind(.{ .code = .enter }, &.{edit(.typeAtCursor("\n"))}),
+        bind(.{ .code = .tab }, &.{edit(.typeAtCursor("\t"))}),
         bind(left, move(.{ .left = 1 }, false)),
         bind(right, move(.{ .right = 1 }, false)),
     },

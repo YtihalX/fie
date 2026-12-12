@@ -38,6 +38,9 @@ pub const View = struct {
     register: ?u21 = null,
     /// Whether `"` waits for the register's name.
     awaiting_register: bool = false,
+    /// Whether the selections took in a character with `append` that
+    /// leaving insert mode gives back.
+    appending: bool = false,
 
     /// A view whose selection set holds `initial`, in normal mode.
     pub fn init(buffer: *Buffer, initial: Selection, map: *const Keymap, registers: *Registers) std.mem.Allocator.Error!View {
@@ -118,7 +121,7 @@ pub const View = struct {
                 var bytes: [4]u8 = undefined;
                 // A key holds a Unicode scalar value.
                 const len = std.unicode.utf8Encode(c, &bytes) catch unreachable;
-                try self.perform(.{ .buffer = .{ .edit = .insert(bytes[0..len]) } }, null);
+                try self.perform(.{ .buffer = .{ .edit = .typeAtCursor(bytes[0..len]) } }, null);
             },
         }
     }
@@ -167,6 +170,7 @@ pub const View = struct {
                     self.awaiting_register = true;
                     self.count = count;
                 },
+                .append => try self.append(),
             },
             .registers => |register_action| {
                 const name = self.register orelse Registers.default;
@@ -250,10 +254,33 @@ pub const View = struct {
         try self.buffer.edit(self.selections, .{ .address = .selection, .text = .{ .each = texts } });
     }
 
-    /// Insert mode is one undo step: entering it opens one, leaving closes it.
+    /// See `action.ViewAction.append`. The line break is the view's own
+    /// edit, so in insert mode it joins the session's undo step.
+    fn append(self: *View) !void {
+        const items = self.selectionSet().items.items;
+        const last = items[items.len - 1];
+        if (!last.isEmpty() and last.range().end == self.buffer.document.len()) {
+            const gpa = self.buffer.gpa;
+            const texts = try gpa.alloc([]const u8, items.len);
+            defer gpa.free(texts);
+            @memset(texts, "");
+            texts[texts.len - 1] = "\n";
+            // Placed by `keep`, the last selection takes in the line break.
+            try self.buffer.edit(self.selections, .{ .address = .end, .text = .{ .each = texts } });
+        }
+        self.buffer.select(self.selections, .append);
+        self.appending = true;
+    }
+
+    /// Insert mode is one undo step: entering it opens one, leaving closes
+    /// it and gives back what `append` took in.
     fn enterMode(self: *View, mode: Mode) void {
         if (self.mode == mode) return;
-        if (self.mode == .insert) self.buffer.endStep(self.selections);
+        if (self.mode == .insert) {
+            self.buffer.endStep(self.selections);
+            if (self.appending) self.buffer.select(self.selections, .unappend);
+            self.appending = false;
+        }
         if (mode == .insert) self.buffer.beginStep(self.selections);
         self.mode = mode;
     }
@@ -458,13 +485,15 @@ test "View makes each insert session one undo step" {
     var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
     defer view.deinit();
 
+    // `i` turns the block cursor backward; it stays on 'x'.
     try press(&view, "ihello<esc>");
     try std.testing.expectEqual(Mode.normal, view.mode);
     try expectText(&buffer, "hellox");
-    try expectSelections(&view, &.{.{ .anchor = 5, .head = 6 }});
+    try expectSelections(&view, &.{.{ .anchor = 6, .head = 5 }});
+    // Undo restores the selections as typing began.
     try press(&view, "u");
     try expectText(&buffer, "x");
-    try expectSelections(&view, &.{.{ .anchor = 0, .head = 1 }});
+    try expectSelections(&view, &.{.{ .anchor = 1, .head = 0 }});
     try press(&view, "U");
     try expectText(&buffer, "hellox");
 
@@ -514,6 +543,192 @@ test "View changes a selection as one undo step" {
     try press(&view, "<esc>u");
     try expectText(&buffer, "abc");
     try expectSelections(&view, &.{.{ .anchor = 0, .head = 2 }});
+}
+
+test "View enters insert mode six ways, as in Helix" {
+    const gpa = std.testing.allocator;
+    const Case = struct {
+        keys: []const u8,
+        text: []const u8,
+        /// After Esc.
+        after: Selection,
+        /// As typing began, which undo restores.
+        began: Selection,
+        /// Another user's block cursor, which starts on the 'b' of "baz".
+        other: Selection,
+    };
+    const cases = [_]Case{
+        .{ .keys = "i", .text = "  Xfoo bar\nbaz", .after = .{ .anchor = 6, .head = 3 }, .began = .{ .anchor = 5, .head = 2 }, .other = .{ .anchor = 11, .head = 12 } },
+        // The selection grows over what is typed.
+        .{ .keys = "a", .text = "  fooX bar\nbaz", .after = .{ .anchor = 2, .head = 6 }, .began = .{ .anchor = 2, .head = 6 }, .other = .{ .anchor = 11, .head = 12 } },
+        .{ .keys = "I", .text = "  Xfoo bar\nbaz", .after = .{ .anchor = 3, .head = 4 }, .began = .{ .anchor = 2, .head = 3 }, .other = .{ .anchor = 11, .head = 12 } },
+        .{ .keys = "A", .text = "  foo barX\nbaz", .after = .{ .anchor = 10, .head = 11 }, .began = .{ .anchor = 9, .head = 10 }, .other = .{ .anchor = 11, .head = 12 } },
+        .{ .keys = "o", .text = "  foo bar\nX\nbaz", .after = .{ .anchor = 11, .head = 12 }, .began = .{ .anchor = 2, .head = 5 }, .other = .{ .anchor = 12, .head = 13 } },
+        .{ .keys = "O", .text = "X\n  foo bar\nbaz", .after = .{ .anchor = 1, .head = 2 }, .began = .{ .anchor = 2, .head = 5 }, .other = .{ .anchor = 12, .head = 13 } },
+    };
+    for (cases) |case| {
+        var buffer = try Buffer.init(gpa, "  foo bar\nbaz", null);
+        defer buffer.deinit();
+        var registers: Registers = .init(gpa);
+        defer registers.deinit();
+        var view = try View.init(&buffer, .{ .anchor = 2, .head = 5 }, &keymap.default, &registers);
+        defer view.deinit();
+        const other = try buffer.addSelectionSet(.{ .anchor = 10, .head = 11 });
+
+        try press(&view, case.keys);
+        try std.testing.expectEqual(Mode.insert, view.mode);
+        try press(&view, "X<esc>");
+        try expectText(&buffer, case.text);
+        try expectSelections(&view, &.{case.after});
+        try std.testing.expectEqualSlices(Selection, &.{case.other}, buffer.selectionSet(other).items.items);
+        // One undo step.
+        try press(&view, "u");
+        try expectText(&buffer, "  foo bar\nbaz");
+        try expectSelections(&view, &.{case.began});
+    }
+}
+
+test "View appends after every selection" {
+    const gpa = std.testing.allocator;
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+
+    // A last selection that ends the text gets a line break to take in,
+    // in the same undo step; another user's cursor at the end stays on
+    // that line break.
+    {
+        var buffer = try Buffer.init(gpa, "abc", null);
+        defer buffer.deinit();
+        var view = try View.init(&buffer, .{ .anchor = 2, .head = 3 }, &keymap.default, &registers);
+        defer view.deinit();
+        const other = try buffer.addSelectionSet(.point(3));
+        try press(&view, "a");
+        try expectText(&buffer, "abc\n");
+        try expectSelections(&view, &.{.{ .anchor = 2, .head = 4 }});
+        try press(&view, "x<esc>");
+        try expectText(&buffer, "abcx\n");
+        try expectSelections(&view, &.{.{ .anchor = 2, .head = 4 }});
+        try std.testing.expectEqualSlices(Selection, &.{.{ .anchor = 4, .head = 5 }}, buffer.selectionSet(other).items.items);
+        try press(&view, "u");
+        try expectText(&buffer, "abc");
+        try expectSelections(&view, &.{.{ .anchor = 2, .head = 3 }});
+    }
+    // After `x` on a final line that has a line break, the typed text goes
+    // on a line of its own.
+    {
+        var buffer = try Buffer.init(gpa, "abc\n", null);
+        defer buffer.deinit();
+        var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+        defer view.deinit();
+        try press(&view, "xaxy<esc>");
+        try expectText(&buffer, "abc\nxy\n");
+        try expectSelections(&view, &.{.{ .anchor = 0, .head = 6 }});
+    }
+    // An empty document has nothing to take in.
+    {
+        var buffer = try Buffer.init(gpa, "", null);
+        defer buffer.deinit();
+        var view = try View.init(&buffer, .point(0), &keymap.default, &registers);
+        defer view.deinit();
+        try press(&view, "ax<esc>");
+        try expectText(&buffer, "x");
+        try expectSelections(&view, &.{.point(1)});
+        try press(&view, "u");
+        try expectText(&buffer, "");
+        try expectSelections(&view, &.{.point(0)});
+    }
+    // Backspace removes what was typed, then the selection's own last
+    // character; an arrow then moves the block cursor, and typing follows
+    // it.
+    {
+        var buffer = try Buffer.init(gpa, "abcd", null);
+        defer buffer.deinit();
+        var view = try View.init(&buffer, .{ .anchor = 1, .head = 2 }, &keymap.default, &registers);
+        defer view.deinit();
+        try press(&view, "ax<bs>");
+        try expectText(&buffer, "abcd");
+        try expectSelections(&view, &.{.{ .anchor = 1, .head = 3 }});
+        try press(&view, "<bs>");
+        try expectText(&buffer, "acd");
+        try expectSelections(&view, &.{.{ .anchor = 1, .head = 2 }});
+        try press(&view, "<left>y<esc>");
+        try expectText(&buffer, "yacd");
+        try expectSelections(&view, &.{.{ .anchor = 1, .head = 2 }});
+    }
+    // Every selection takes in a character; touching ones stay apart.
+    {
+        var buffer = try Buffer.init(gpa, "ab cd ef", null);
+        defer buffer.deinit();
+        var view = try View.init(&buffer, .{ .anchor = 0, .head = 2 }, &keymap.default, &registers);
+        defer view.deinit();
+        try buffer.addSelection(view.selections, .{ .anchor = 3, .head = 5 });
+        try press(&view, "aX<esc>");
+        try expectText(&buffer, "abX cdX ef");
+        try expectSelections(&view, &.{ .{ .anchor = 0, .head = 3 }, .{ .anchor = 4, .head = 7 } });
+    }
+}
+
+test "View opens lines below and above" {
+    const gpa = std.testing.allocator;
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+
+    // Below a last line without a line break, the line gets one first.
+    {
+        var buffer = try Buffer.init(gpa, "ab", null);
+        defer buffer.deinit();
+        var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+        defer view.deinit();
+        try press(&view, "oX<esc>");
+        try expectText(&buffer, "ab\nX\n");
+        try expectSelections(&view, &.{.{ .anchor = 4, .head = 5 }});
+    }
+    // Two cursors on one line open two lines, below or above.
+    {
+        var buffer = try Buffer.init(gpa, "ab\ncd", null);
+        defer buffer.deinit();
+        var view = try View.init(&buffer, .{ .anchor = 0, .head = 1 }, &keymap.default, &registers);
+        defer view.deinit();
+        try buffer.addSelection(view.selections, .{ .anchor = 1, .head = 2 });
+        try press(&view, "oX<esc>");
+        try expectText(&buffer, "ab\nX\nX\ncd");
+        try expectSelections(&view, &.{ .{ .anchor = 4, .head = 5 }, .{ .anchor = 6, .head = 7 } });
+        try press(&view, "uOY<esc>");
+        try expectText(&buffer, "Y\nY\nab\ncd");
+        try expectSelections(&view, &.{ .{ .anchor = 1, .head = 2 }, .{ .anchor = 3, .head = 4 } });
+    }
+}
+
+test "View inserts at a blank line's start with I" {
+    const gpa = std.testing.allocator;
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var buffer = try Buffer.init(gpa, "a\n  \nb", null);
+    defer buffer.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 3, .head = 4 }, &keymap.default, &registers);
+    defer view.deinit();
+    try press(&view, "IX<esc>");
+    try expectText(&buffer, "a\nX  \nb");
+    try expectSelections(&view, &.{.{ .anchor = 3, .head = 4 }});
+}
+
+test "View extends to a line's start or line break in select mode" {
+    const gpa = std.testing.allocator;
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var buffer = try Buffer.init(gpa, "  foo bar\nbaz", null);
+    defer buffer.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 2, .head = 5 }, &keymap.default, &registers);
+    defer view.deinit();
+
+    // As Helix's `put_cursor`: the anchor's character and the target's.
+    try press(&view, "vI");
+    try expectSelections(&view, &.{.{ .anchor = 2, .head = 3 }});
+    try press(&view, "<esc>vlA");
+    try expectSelections(&view, &.{.{ .anchor = 2, .head = 10 }});
+    try press(&view, "X<esc>");
+    try expectText(&buffer, "  foo barX\nbaz");
+    try std.testing.expectEqual(Mode.normal, view.mode);
 }
 
 test "View types special keys and any character in insert mode" {

@@ -202,9 +202,11 @@ The implementation and tests live together in
   `line_start` goes to the line's first byte, `line_end` to its last
   character or, on an empty line, its line break, and `first_non_blank` to
   its first byte that isn't a space or tab, leaving a blank line's selection
-  alone. Without extending, the result is a cursor on the target. Extending
-  keeps the anchor's character selected: when the head crosses the anchor,
-  the anchor moves to the other side of its character.
+  alone, where `first_non_blank_or_line_start` goes to the line's start.
+  `line_break` goes to the line's line break, or to the end of the text on
+  a last line without one. Without extending, the result is a cursor on the
+  target. Extending keeps the anchor's character selected: when the head
+  crosses the anchor, the anchor moves to the other side of its character.
 - **Word motions select what they move over,** as Helix's do: to the next
   word's start, the next word's end, or back to a word's start, a count of
   times, stopping at either end of the text. A word boundary is where the
@@ -219,7 +221,10 @@ The implementation and tests live together in
   next line when it already holds whole lines; a count adds more lines.
   Collapsing makes each selection a cursor on its block cursor's
   character, flipping swaps anchor and head, and selecting all leaves one
-  selection over the whole text.
+  selection over the whole text. Facing backward points each selection
+  backward. Appending points each selection forward and takes in the
+  character after it, where the text has one, so neighbours can merge;
+  unappending gives a forward selection's last character back.
 
 ## Current editing behavior
 
@@ -235,16 +240,20 @@ The implementation and tests live together in
   text: `selection` addresses the selection's own text, `start` and `end`
   the empty range at its start and end, `character_before` the character
   before its start, empty at the start of the text, `line_start` the start
-  of its first line, and `next_line` the start of the line after its last.
+  of its first line, `next_line` the start of the line after its last,
+  `cursor` the empty range at its block cursor, before its last character
+  when it points forward, and `character_before_cursor` the character
+  before that, empty at the start of the text.
   After a last line without a line break, `next_line` is the end of the
   text, and the first selection there gets a line break before its text.
   The text is `one` for every selection, or `each`, one value per
   selection in order, where selections past the last value get the last.
   `delete` is the selection with no text, `delete_backward` the character
-  before with no text, and `insert(text)` the start with `text`. Text that
-  isn't valid UTF-8 fails with `InvalidUtf8`, and `each` with no values
-  fails with `EmptyText`, both before any edit; an empty range with no
-  text changes nothing.
+  before with no text, `insert(text)` the start with `text`, `backspace`
+  the character before the cursor with no text, and `typeAtCursor(text)`
+  the cursor with `text`. Text that isn't valid UTF-8 fails with
+  `InvalidUtf8`, and `each` with no values fails with `EmptyText`, both
+  before any edit; an empty range with no text changes nothing.
 - **Edits go back to front.** An edit only shifts text after it, so each
   address uses its selection's offsets as they were; addresses must not
   overlap. Each replacement is one edit through a `Transaction`, which
@@ -257,9 +266,11 @@ The implementation and tests live together in
   other offsets at or before its start stay, and offsets inside it move to
   the end of the new text. Other selections' replacements move it as `map`
   does. So a deleted selection becomes a cursor on the character after it,
-  typed text goes before a selection and the next keystroke lands after
-  it, a selection whose text was replaced covers the new text, and a
-  cursor at the end of the text stays at the end.
+  text inserted at a selection's start goes before it and the next
+  keystroke lands after it, text typed at a forward selection's block
+  cursor goes inside it, before its last character, a selection whose text
+  was replaced covers the new text, and a cursor at the end of the text
+  stays at the end.
 - **Or each selection selects its new text,** pointing the way it pointed,
   with the `select_inserted` placement. Other selections' new text at the
   same offset, as at the start of a shared line, comes before it in the
@@ -371,6 +382,22 @@ the keys are in [src/keymap.zig](src/keymap.zig) and actions in
   whose motions extend. Entering insert mode opens an undo step for the
   view's selection set and leaving it closes the step, so a typing session
   undoes at once; `Ctrl-s` in insert mode closes the step and opens another.
+  Undo restores the selections as they were when the step's first edit
+  was made.
+- **Insert mode types at each block cursor,** as Helix does; Backspace
+  deletes the character before it, and the arrows move it. The keys into
+  insert mode place the cursors first: `i` turns each selection backward,
+  so its cursor is on its first character; `I` puts a cursor on its line's
+  first non-blank character, or its start on a blank line; `A` on its
+  line's line break; `o` and `O` open a line below or above and select its
+  line break, with one line per selection and a line break first after a
+  last line without one; `c` deletes the selection. In select mode, `I`
+  and `A` extend instead.
+- **`a` types after each selection's text.** It points each selection
+  forward and takes in the character after it, so typed text goes inside
+  the selection; leaving insert mode gives that character back. A
+  non-empty last selection that ends the text first gets a line break
+  after it to take in, which joins the typing session's undo step.
 - **Keys go through the current mode's table.** A key is bound either to a
   list of actions, performed in order until one fails, or to a nested table
   that waits for the next key, as `g` does. The keys follow Helix's for what

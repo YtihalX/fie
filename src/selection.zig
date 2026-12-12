@@ -92,6 +92,9 @@ pub const Selection = struct {
                 break :target @max(line.start, previousOf(doc, line.end));
             },
             .first_non_blank => (doc.firstNonBlank(from) catch unreachable) orelse return self,
+            .first_non_blank_or_line_start => (doc.firstNonBlank(from) catch unreachable) orelse
+                (doc.lineAt(from) catch unreachable).start,
+            .line_break => (doc.lineAt(from) catch unreachable).end,
             else => unreachable,
         };
         return self.putCursor(doc, target, extend);
@@ -147,15 +150,20 @@ pub const Selection = struct {
 /// characters, across line breaks, and stop at the start and end of the
 /// text. `line_end` goes to the line's last character, or to its line break
 /// when the line is empty. `first_non_blank` skips spaces and tabs, and
-/// leaves the selection alone on a blank line. The word motions repeat a
-/// count of times and stop early at either end of the text; see
-/// `wordStep`. A long word runs words and punctuation together.
+/// leaves the selection alone on a blank line, where
+/// `first_non_blank_or_line_start` goes to the line's start. `line_break`
+/// goes to the line's line break, or to the end of the text on a last line
+/// without one. The word motions repeat a count of times and stop early at
+/// either end of the text; see `wordStep`. A long word runs words and
+/// punctuation together.
 pub const Motion = union(enum) {
     left: usize,
     right: usize,
     line_start,
     line_end,
     first_non_blank,
+    first_non_blank_or_line_start,
+    line_break,
     next_word_start: usize,
     next_word_end: usize,
     previous_word_start: usize,

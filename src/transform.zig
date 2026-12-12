@@ -26,6 +26,16 @@ pub const SelectionTransform = union(enum) {
     flip,
     /// One selection over the whole text.
     select_all,
+    /// Each selection points backward, so its block cursor is on its first
+    /// character, where `i` types.
+    face_backward,
+    /// Each selection points forward and takes in the character after it,
+    /// where the text has one, so its block cursor is just past its text,
+    /// where `a` types.
+    append,
+    /// A forward selection gives back the character `append` took in: its
+    /// end moves one character back.
+    unappend,
 
     pub fn apply(self: SelectionTransform, doc: *const Document, selections: *Selections) void {
         const items = selections.items.items;
@@ -45,6 +55,20 @@ pub const SelectionTransform = union(enum) {
                 items[0] = .{ .anchor = 0, .head = doc.len() };
                 selections.items.shrinkRetainingCapacity(1);
                 selections.primary = 0;
+            },
+            // These keep every start; `append` can make neighbours overlap,
+            // and they merge.
+            .face_backward => for (items) |*sel| {
+                const range = sel.range();
+                sel.* = .{ .anchor = range.end, .head = range.start };
+            },
+            .append => for (items) |*sel| {
+                const range = sel.range();
+                // Selections hold code-point boundaries.
+                sel.* = .{ .anchor = range.start, .head = doc.nextBoundary(range.end) catch unreachable };
+            },
+            .unappend => for (items) |*sel| {
+                if (sel.head > sel.anchor) sel.head = doc.previousBoundary(sel.head) catch unreachable;
             },
         }
         selections.widenAndMerge(doc);
@@ -116,6 +140,12 @@ pub const TextTransform = struct {
         /// end of the text, and the first selection there gets a line break
         /// before its text, so what follows starts a line.
         next_line,
+        /// The empty range at the selection's block cursor: before its last
+        /// character when it points forward, else at its start.
+        cursor,
+        /// The character before the selection's block cursor; empty at the
+        /// start of the text.
+        character_before_cursor,
 
         /// The range for `sel` in `doc`, whose text before `limit` is as it
         /// was when `sel` was valid; `apply` passes the start of the range
@@ -134,8 +164,23 @@ pub const TextTransform = struct {
                 // The line break may lie past `limit`, in edited text; the
                 // range is then a selection later on the line's, `limit`.
                 .next_line => @min(nextLineStart(doc, lastOf(doc, sel)), limit),
+                .cursor => cursorBefore(doc, sel, limit),
+                .character_before_cursor => {
+                    const block = cursorBefore(doc, sel, limit);
+                    return .{ .start = doc.previousBoundary(block) catch unreachable, .end = block };
+                },
             };
             return .{ .start = at, .end = at };
+        }
+
+        /// `sel`'s block cursor, in `doc` whose text before `limit` is as
+        /// it was. Past `limit`, the next selection, a block cursor right
+        /// after `sel`, edited the character before its own cursor, which
+        /// was `sel`'s last character; it then started at `sel`'s cursor,
+        /// which is `limit`.
+        fn cursorBefore(doc: *const Document, sel: Selection, limit: ByteOffset) ByteOffset {
+            if (sel.head > sel.anchor and sel.head > limit) return limit;
+            return sel.cursor(doc);
         }
     };
 
@@ -155,12 +200,20 @@ pub const TextTransform = struct {
 
     /// Delete every selection's text.
     pub const delete: TextTransform = .{ .address = .selection, .text = .{ .one = "" } };
-    /// Delete the character before every selection, as backspace does.
+    /// Delete the character before every selection's start.
     pub const delete_backward: TextTransform = .{ .address = .character_before, .text = .{ .one = "" } };
+    /// Delete the character before every block cursor, as backspace does in
+    /// insert mode.
+    pub const backspace: TextTransform = .{ .address = .character_before_cursor, .text = .{ .one = "" } };
 
     /// Type `text` before every selection.
     pub fn insert(text: []const u8) TextTransform {
         return .{ .address = .start, .text = .{ .one = text } };
+    }
+
+    /// Type `text` at every block cursor, as insert mode does.
+    pub fn typeAtCursor(text: []const u8) TextTransform {
+        return .{ .address = .cursor, .text = .{ .one = text } };
     }
 
     /// The most bytes applying to `count` selections can add, or null when
@@ -253,11 +306,12 @@ pub const TextTransform = struct {
                         .head = keep(placed.head, range, inserted.len),
                     };
                     // Outside a run, a placed selection starts at or after
-                    // `range.start`, where every later edit ends, and maps
-                    // past text inserted at its start; an empty one lies
-                    // past it unless no text is inserted. So later edits
-                    // only shift it, but for a later run's inserts, which
-                    // the run settles.
+                    // where every later edit ends: `range.start`, or for an
+                    // address inside the selection, the selection's start.
+                    // It maps past text inserted at its start; an empty one
+                    // lies past it unless no text is inserted. So later
+                    // edits only shift it, but for a later run's inserts,
+                    // which the run settles.
                     std.debug.assert(range.start == range.end or !placed.isEmpty() or placed.head > range.start or inserted.len == 0);
                     break :placed placed;
                 },
@@ -532,6 +586,67 @@ test "delete_backward removes the character before every selection" {
     try TextTransform.delete_backward.apply(gpa, &empty, &none, &tx);
     try std.testing.expectEqual(0, tx.changes.items.len);
     try std.testing.expectEqual(0, empty.version);
+}
+
+test "typing and backspace act at every block cursor" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.init("abcdef", gpa);
+    defer doc.deinit();
+    // "bc" forward, its cursor on 'c'; 'e' backward, its cursor on 'e'; and
+    // the end of the text.
+    var own = try Selections.init(gpa, &doc, .{ .anchor = 1, .head = 3 });
+    defer own.deinit(gpa);
+    try own.add(gpa, &doc, .{ .anchor = 5, .head = 4 });
+    try own.add(gpa, &doc, .point(6));
+    var tx: Transaction = .{};
+    defer tx.deinit(gpa);
+
+    // The forward selection takes in what goes in before its cursor.
+    try TextTransform.typeAtCursor("x").apply(gpa, &doc, &own, &tx);
+    try expectText(&doc, "abxcdxefx");
+    try expectSelections(own, &.{ .{ .anchor = 1, .head = 4 }, .{ .anchor = 7, .head = 6 }, .point(9) }, 2);
+    try TextTransform.backspace.apply(gpa, &doc, &own, &tx);
+    try expectText(&doc, "abcdef");
+    try expectSelections(own, &.{ .{ .anchor = 1, .head = 3 }, .{ .anchor = 5, .head = 4 }, .point(6) }, 2);
+
+    // The cursor on 'c' deletes "é", the last character of "aé" before it,
+    // which then deletes the 'a' before its cursor, now on the deleted "é".
+    var word = try Document.init("aéc", gpa);
+    defer word.deinit();
+    var neighbours = try Selections.init(gpa, &word, .{ .anchor = 0, .head = 3 });
+    defer neighbours.deinit(gpa);
+    try neighbours.add(gpa, &word, .{ .anchor = 3, .head = 4 });
+    tx.clear();
+    try TextTransform.backspace.apply(gpa, &word, &neighbours, &tx);
+    try expectText(&word, "c");
+    try expectSelections(neighbours, &.{.{ .anchor = 0, .head = 1 }}, 0);
+}
+
+test "selections face backward, take in the next character and give it back" {
+    const gpa = std.testing.allocator;
+    var doc = try Document.init("ab cd", gpa);
+    defer doc.deinit();
+    var sels = try Selections.init(gpa, &doc, .{ .anchor = 0, .head = 2 });
+    defer sels.deinit(gpa);
+    try sels.add(gpa, &doc, .{ .anchor = 4, .head = 3 });
+
+    (SelectionTransform{ .face_backward = {} }).apply(&doc, &sels);
+    try expectSelections(sels, &.{ .{ .anchor = 2, .head = 0 }, .{ .anchor = 4, .head = 3 } }, 1);
+    // Forward, one character on: touching selections stay apart, and
+    // overlapping ones merge.
+    (SelectionTransform{ .append = {} }).apply(&doc, &sels);
+    try expectSelections(sels, &.{ .{ .anchor = 0, .head = 3 }, .{ .anchor = 3, .head = 5 } }, 1);
+    (SelectionTransform{ .append = {} }).apply(&doc, &sels);
+    try expectSelections(sels, &.{.{ .anchor = 0, .head = 5 }}, 0);
+    // At the end of the text there is no character to take in.
+    (SelectionTransform{ .append = {} }).apply(&doc, &sels);
+    try expectSelections(sels, &.{.{ .anchor = 0, .head = 5 }}, 0);
+    (SelectionTransform{ .unappend = {} }).apply(&doc, &sels);
+    try expectSelections(sels, &.{.{ .anchor = 0, .head = 4 }}, 0);
+    // A backward selection gives nothing back.
+    (SelectionTransform{ .face_backward = {} }).apply(&doc, &sels);
+    (SelectionTransform{ .unappend = {} }).apply(&doc, &sels);
+    try expectSelections(sels, &.{.{ .anchor = 4, .head = 0 }}, 0);
 }
 
 test "replacing a selection's text selects the new text" {
@@ -828,6 +943,12 @@ test "apply agrees with the reference where selections share an address" {
         .{ .anchor = 6, .head = 7 },
         .{ .anchor = 7, .head = 12 },
     }, 0, .{ .address = .line_start, .text = .{ .one = "L\n" }, .placement = .select_inserted }, 2);
+    // A cursor's text replaces the last character of the selection before
+    // it, whose own cursor was on that character.
+    try expectApplyAgrees("aé😀c", &.{
+        .{ .anchor = 0, .head = 7 },
+        .{ .anchor = 7, .head = 8 },
+    }, 1, .{ .address = .character_before_cursor, .text = .{ .each = &.{ "XY", "Z" } } }, null);
 }
 
 test "apply and mapping agree with mapping through every edit" {
