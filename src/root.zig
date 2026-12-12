@@ -13,6 +13,8 @@ pub const keymap = @import("keymap.zig");
 pub const view = @import("view.zig");
 pub const register = @import("register.zig");
 pub const width = @import("width.zig");
+pub const language = @import("language.zig");
+pub const editor = @import("editor.zig");
 const std = @import("std");
 
 test {
@@ -31,4 +33,6 @@ test {
     _ = view;
     _ = register;
     _ = width;
+    _ = language;
+    _ = editor;
 }

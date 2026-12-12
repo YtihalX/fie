@@ -15,6 +15,9 @@ syntax tree and its selection sets, passes every edit's changes to all of
 them, keeps an undo history, and opens and saves the document's file. A
 `View` turns keys into actions through a keymap, in a mode, at its own
 selection set in a buffer. `Registers` hold yanked text that views paste.
+`Languages` choose a file's grammar by its extension, and an `Editor` owns
+the open files, one buffer each, their views, the registers and the
+languages, and sends keys to the focused view.
 
 ## Design principle
 
@@ -154,6 +157,24 @@ The tests use the vendored Zig grammar and its highlight query.
   past the end fails with `InvalidRange`.
 - **Zig allocators don't track Tree-sitter memory.** The parser, tree,
   query and cursor allocate with Tree-sitter's libc allocator.
+
+## Current language behavior
+
+The implementation and tests live together in
+[src/language.zig](src/language.zig).
+
+- **Languages are compiled into fie.** Each has a name, the file
+  extensions that mark its files, its Tree-sitter language and its
+  highlight query. Today there is only Zig, for `zig` and `zon` files, as in
+  Helix; the grammar parses a ZON file with an error, so its highlighting
+  is approximate.
+- **A file's language goes by its extension,** the part after the last dot
+  of its name, compared exactly: `MAIN.ZIG` has no language, and neither
+  has a name whose only dot starts it, such as `.zig`.
+- **Grammars are compiled on first use and kept.** `Languages` compiles a
+  language's grammar the first time a file needs it and shares it with
+  every later one, until `deinit`; a failed compilation keeps nothing. Each
+  grammar is allocated on its own, so buffers can borrow it.
 
 ## Current display width behavior
 
@@ -471,3 +492,25 @@ yanking and pasting are in [src/view.zig](src/view.zig).
   and the new text stays selected.
 - **Yanking, deleting, pasting and replacing leave select mode,** as in
   Helix.
+
+## Current editor behavior
+
+The implementation and tests live together in
+[src/editor.zig](src/editor.zig).
+
+- **An `Editor` owns the open files.** It holds one buffer per file, the
+  views on them, the registers the views share and the languages' grammars.
+  It borrows the I/O, the directory paths are relative to, and the keymap.
+  It must stay in place after `init`, since its views point into it.
+- **A file is opened once.** Files go by their absolute path: resolved,
+  with symlinks followed, for a file that exists, and made absolute for one
+  that doesn't. `open` returns the view of a file already open; otherwise
+  it opens the file in its language, as a missing file opens empty, and
+  makes a view with a cursor at its start. Either way that view is focused.
+  When opening fails, nothing is opened.
+- **Keys go to the focused view;** with no view, they do nothing. `save`
+  saves a view's file.
+- **A buffer goes with its last view.** `close` removes a view, and its
+  buffer when no other view shows it. Closing a dirty buffer's last view
+  fails with `UnsavedChanges` unless forced, as Helix's `:q` and `:q!`
+  do. When the focused view goes, the newest view left is focused.

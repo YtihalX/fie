@@ -371,9 +371,8 @@ pub const Buffer = struct {
     }
 };
 
-const ts = @import("tree-sitter");
-extern fn tree_sitter_zig() callconv(.c) *const ts.Language;
-const zig_highlights = @embedFile("zig_highlights");
+const zig_language = @import("language.zig").zig;
+const zig_highlights = zig_language.highlights;
 
 fn expectText(doc: *const Document, expected: []const u8) !void {
     const text = try doc.slice(.{ .start = 0, .end = doc.len() }, std.testing.allocator);
@@ -387,7 +386,7 @@ fn expectSelections(selections: *const Selections, expected: []const Selection) 
 
 test "Buffer passes an edit's changes to every selection set and the tree" {
     const gpa = std.testing.allocator;
-    var grammar = try Grammar.init(gpa, tree_sitter_zig(), zig_highlights);
+    var grammar = try Grammar.init(gpa, zig_language.tree_sitter(), zig_highlights);
     defer grammar.deinit(gpa);
 
     // Bytes: "const ab = 1;" at 0-12 with LF at 13, and "const cd = ab;" at
@@ -448,7 +447,7 @@ test "Buffer moves one selection set and edits text without a language" {
 
 test "Buffer keeps every observer in step when an edit fails" {
     const gpa = std.testing.allocator;
-    var grammar = try Grammar.init(gpa, tree_sitter_zig(), zig_highlights);
+    var grammar = try Grammar.init(gpa, zig_language.tree_sitter(), zig_highlights);
     defer grammar.deinit(gpa);
 
     try std.testing.checkAllAllocationFailures(gpa, struct {
@@ -508,7 +507,7 @@ test "Buffer keeps a CRLF file's line endings through edits" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var grammar = try Grammar.init(gpa, tree_sitter_zig(), zig_highlights);
+    var grammar = try Grammar.init(gpa, zig_language.tree_sitter(), zig_highlights);
     defer grammar.deinit(gpa);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "crlf.txt", .data = "a\r\nb" });
@@ -590,7 +589,7 @@ test "Buffer saving keeps permissions and symlinks" {
 
 test "Buffer undoes and redoes edits" {
     const gpa = std.testing.allocator;
-    var grammar = try Grammar.init(gpa, tree_sitter_zig(), zig_highlights);
+    var grammar = try Grammar.init(gpa, zig_language.tree_sitter(), zig_highlights);
     defer grammar.deinit(gpa);
     var buffer = try Buffer.init(gpa, "abc", &grammar);
     defer buffer.deinit();
@@ -700,7 +699,7 @@ test "Buffer knows when undo and redo bring back the saved text" {
 
 test "Buffer undo takes back exactly what a failed edit or undo did" {
     const gpa = std.testing.allocator;
-    var grammar = try Grammar.init(gpa, tree_sitter_zig(), zig_highlights);
+    var grammar = try Grammar.init(gpa, zig_language.tree_sitter(), zig_highlights);
     defer grammar.deinit(gpa);
 
     // Cursors at four offsets, and another set's on 'a' to 'd' right after

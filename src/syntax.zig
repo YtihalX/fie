@@ -466,12 +466,12 @@ const LuaPattern = struct {
     }
 };
 
-extern fn tree_sitter_zig() callconv(.c) *const ts.Language;
+const zig_language = @import("language.zig").zig;
 
 /// Highlight `source` with `query_source` and render it like `render`.
 fn renderHighlights(query_source: []const u8, source: []const u8, range: ?Range) ![]u8 {
     const gpa = std.testing.allocator;
-    var grammar = try Grammar.init(gpa, tree_sitter_zig(), query_source);
+    var grammar = try Grammar.init(gpa, zig_language.tree_sitter(), query_source);
     defer grammar.deinit(gpa);
     var doc = try Document.init(source, gpa);
     defer doc.deinit();
@@ -553,7 +553,7 @@ fn expectSpans(rendered: []const u8, comptime spans: []const u8) !void {
     }
 }
 
-const zig_highlights = @embedFile("zig_highlights");
+const zig_highlights = zig_language.highlights;
 
 test "Syntax gives a node the id of the last pattern whose predicates pass" {
     const rendered = try renderHighlights(zig_highlights,
@@ -597,7 +597,7 @@ test "Syntax parses a code point that rope leaves split" {
     defer doc.deinit();
     try std.testing.expectEqual(@as(usize, 1024), doc.rope.chunkAt(0).len);
 
-    var grammar = try Grammar.init(gpa, tree_sitter_zig(), zig_highlights);
+    var grammar = try Grammar.init(gpa, zig_language.tree_sitter(), zig_highlights);
     defer grammar.deinit(gpa);
     var syntax = try Syntax.init(&grammar, &doc);
     defer syntax.deinit(gpa);
@@ -608,7 +608,7 @@ test "Syntax parses a code point that rope leaves split" {
 
 test "Syntax.edit matches a fresh parse" {
     const gpa = std.testing.allocator;
-    var grammar = try Grammar.init(gpa, tree_sitter_zig(), zig_highlights);
+    var grammar = try Grammar.init(gpa, zig_language.tree_sitter(), zig_highlights);
     defer grammar.deinit(gpa);
     var doc = try Document.init(
         \\const s = "x"; const ab = 1;
@@ -657,7 +657,7 @@ test "Syntax.edit matches a fresh parse" {
 
 test "Syntax.edit matches a fresh parse while code is malformed" {
     const gpa = std.testing.allocator;
-    var grammar = try Grammar.init(gpa, tree_sitter_zig(), zig_highlights);
+    var grammar = try Grammar.init(gpa, zig_language.tree_sitter(), zig_highlights);
     defer grammar.deinit(gpa);
     var doc = try Document.init("const x = 123;\nfn f() void {}\n", gpa);
     defer doc.deinit();
@@ -684,7 +684,7 @@ test "Syntax.edit matches a fresh parse while code is malformed" {
 
 test "Syntax.edit applies one command's changes with one reparse" {
     const gpa = std.testing.allocator;
-    var grammar = try Grammar.init(gpa, tree_sitter_zig(), zig_highlights);
+    var grammar = try Grammar.init(gpa, zig_language.tree_sitter(), zig_highlights);
     defer grammar.deinit(gpa);
     var doc = try Document.init("const ab = 1;\nfn f() void {\n    _ = ab;\n}\n", gpa);
     defer doc.deinit();
@@ -743,10 +743,10 @@ test "Syntax matches Lua patterns like Lua" {
 
 test "Grammar rejects predicates and patterns it cannot check" {
     const gpa = std.testing.allocator;
-    try std.testing.expectError(error.UnsupportedPredicate, Grammar.init(gpa, tree_sitter_zig(),
+    try std.testing.expectError(error.UnsupportedPredicate, Grammar.init(gpa, zig_language.tree_sitter(),
         \\((identifier) @variable (#match? @variable "^a"))
     ));
-    try std.testing.expectError(error.UnsupportedPattern, Grammar.init(gpa, tree_sitter_zig(),
+    try std.testing.expectError(error.UnsupportedPattern, Grammar.init(gpa, zig_language.tree_sitter(),
         \\((identifier) @variable (#lua-match? @variable "^%a"))
     ));
 }
