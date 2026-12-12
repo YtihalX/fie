@@ -91,6 +91,8 @@ fn motions(comptime extend: bool) []const Binding {
             bind(.char('h'), move(.line_start, extend)),
             bind(.char('l'), move(.line_end, extend)),
             bind(.char('s'), move(.first_non_blank, extend)),
+            bind(.char('g'), move(.{ .line_number = 1 }, extend)),
+            bind(.char('e'), move(.last_line, extend)),
         } } },
         bind(.char('w'), move(.{ .next_word_start = 1 }, extend)),
         bind(.char('b'), move(.{ .previous_word_start = 1 }, extend)),

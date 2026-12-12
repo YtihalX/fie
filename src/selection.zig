@@ -108,6 +108,8 @@ pub const Selection = struct {
             .first_non_blank_or_line_start => (doc.firstNonBlank(from) catch unreachable) orelse
                 (doc.lineAt(from) catch unreachable).start,
             .line_break => (doc.lineAt(from) catch unreachable).end,
+            .line_number => |number| lineStart(doc, @min(number -| 1, lastLine(doc))),
+            .last_line => lineStart(doc, lastLine(doc)),
             else => unreachable,
         };
         return self.putCursor(doc, target, extend);
@@ -192,7 +194,11 @@ pub const Selection = struct {
 /// without one. The word motions repeat a count of times and stop early at
 /// either end of the text; see `wordStep`. A long word runs words and
 /// punctuation together. `up` and `down` move a count of lines, keeping the
-/// goal column; see `Selection.goal`.
+/// goal column; see `Selection.goal`. `line_number` goes to the start of a
+/// line counted from 1, where 0 is the first line too, and `last_line` to
+/// the start of the last line. Both stop on the last line that holds
+/// something, as Helix does: an empty line after a final line break is never
+/// a target.
 pub const Motion = union(enum) {
     left: usize,
     right: usize,
@@ -209,7 +215,21 @@ pub const Motion = union(enum) {
     next_long_word_start: usize,
     next_long_word_end: usize,
     previous_long_word_start: usize,
+    line_number: usize,
+    last_line,
 };
+
+/// The offset of the start of row `row`, which must exist.
+fn lineStart(doc: *const Document, row: usize) ByteOffset {
+    return doc.pointToOffset(.{ .row = row, .column = 0 }) catch unreachable;
+}
+
+/// The row of the last line that holds something: the last line, or the one
+/// before it when the last is empty after a final line break.
+fn lastLine(doc: *const Document) usize {
+    const last = doc.lineCount() - 1;
+    return if (lineStart(doc, last) == doc.len()) last -| 1 else last;
+}
 
 /// The offset after the line break of the line holding `offset`, or the end
 /// of the text on the last line.
@@ -1009,4 +1029,40 @@ test "Selections forget the goal column on merging and on edits" {
     try expectSelections(editing, &.{.{ .anchor = 10, .head = 11 }}, 0);
     editing.move(&doc, tab, .{ .down = 1 }, false);
     try expectSelections(editing, &.{.{ .anchor = 13, .head = 14, .goal = 2 }}, 0);
+}
+
+test "Selections go to a line's start by number, or to the last line" {
+    const gpa = std.testing.allocator;
+    // Lines start at 0, 17, 34 and 45, and an empty line follows the final
+    // line break; 'x' on the third line is at 42.
+    var doc = try Document.init("fn main() void {\n    const x = 1;\n    _ = x;\n}\n", gpa);
+    defer doc.deinit();
+    const on_x: Selection = .{ .anchor = 42, .head = 43, .goal = 5 };
+
+    // At the line's start, not its first non-blank; the goal goes.
+    try expectMove(&doc, on_x, .{ .line_number = 1 }, false, .{ .anchor = 0, .head = 1 });
+    try expectMove(&doc, on_x, .{ .line_number = 3 }, false, .{ .anchor = 34, .head = 35 });
+    try expectMove(&doc, on_x, .{ .line_number = 0 }, false, .{ .anchor = 0, .head = 1 });
+    // Past the end, and the last line: "}", not the empty line after it.
+    try expectMove(&doc, on_x, .{ .line_number = 9 }, false, .{ .anchor = 45, .head = 46 });
+    try expectMove(&doc, on_x, .last_line, false, .{ .anchor = 45, .head = 46 });
+    // Extending back to the first line keeps 'x' selected.
+    try expectMove(&doc, on_x, .{ .line_number = 1 }, true, .{ .anchor = 43, .head = 0 });
+
+    // Cursors on the second and third line land on the same place and merge.
+    var cursors = try Selections.init(gpa, &doc, .{ .anchor = 21, .head = 22 });
+    defer cursors.deinit(gpa);
+    try cursors.add(gpa, &doc, on_x);
+    cursors.move(&doc, width.default_tab_width, .{ .line_number = 1 }, false);
+    try expectSelections(cursors, &.{.{ .anchor = 0, .head = 1 }}, 0);
+
+    // Without a final line break the last line is a target; in an empty
+    // document the cursor stays at the end of the text.
+    var unterminated = try Document.init("ab\ncd", gpa);
+    defer unterminated.deinit();
+    try expectMove(&unterminated, .{ .anchor = 0, .head = 1 }, .last_line, false, .{ .anchor = 3, .head = 4 });
+    var empty = try Document.init("", gpa);
+    defer empty.deinit();
+    try expectMove(&empty, .point(0), .last_line, false, .point(0));
+    try expectMove(&empty, .point(0), .{ .line_number = 2 }, false, .point(0));
 }

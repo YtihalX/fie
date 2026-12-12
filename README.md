@@ -226,7 +226,11 @@ The implementation and tests live together in
   its first byte that isn't a space or tab, leaving a blank line's selection
   alone, where `first_non_blank_or_line_start` goes to the line's start.
   `line_break` goes to the line's line break, or to the end of the text on
-  a last line without one. Without extending, the result is a cursor on the
+  a last line without one. `line_number` goes to the start of a line
+  counted from 1, and `last_line` to the start of the last line; both stop
+  on the last line that holds something, so, as in Helix, an empty line
+  after a final line break is never a target, and a number past the end
+  gives the last line. Without extending, the result is a cursor on the
   target. Extending keeps the anchor's character selected: when the head
   crosses the anchor, the anchor moves to the other side of its character.
 - **Moving up and down keeps a goal column,** as Helix does. `up` and
@@ -436,7 +440,8 @@ the keys are in [src/keymap.zig](src/keymap.zig) and actions in
 - **Counts follow Helix.** In normal and select mode a digit that isn't
   bound adds to a count, and `0` only continues one. Each action decides
   what a count means: moves by characters, lines or words and line
-  selection multiply by it, undo and redo repeat, other actions ignore it.
+  selection multiply by it, `gg` takes it as the line to go to, undo and
+  redo repeat, other actions ignore it.
 - **Unbound keys.** In insert mode, an unbound character without Ctrl or
   Alt is typed. Any other unbound key cancels a count, prefix or register
   and does nothing else.

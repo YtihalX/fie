@@ -754,6 +754,31 @@ test "View types special keys and any character in insert mode" {
     try expectText(&buffer, "3dé\n\tzax");
 }
 
+test "View goes to the first, nth and last line" {
+    const gpa = std.testing.allocator;
+    // Lines start at 0, 17, 34 and 45, and an empty line follows the final
+    // line break; 'x' on the third line is at 42.
+    var buffer = try Buffer.init(gpa, "fn main() void {\n    const x = 1;\n    _ = x;\n}\n", null);
+    defer buffer.deinit();
+    var registers: Registers = .init(gpa);
+    defer registers.deinit();
+    var view = try View.init(&buffer, .{ .anchor = 42, .head = 43 }, &keymap.default, &registers);
+    defer view.deinit();
+
+    try press(&view, "ge");
+    try expectSelections(&view, &.{.{ .anchor = 45, .head = 46 }});
+    // A count is the line to go to, and past the end gives the last line.
+    try press(&view, "3gg");
+    try expectSelections(&view, &.{.{ .anchor = 34, .head = 35 }});
+    try press(&view, "9gg");
+    try expectSelections(&view, &.{.{ .anchor = 45, .head = 46 }});
+    try press(&view, "gg");
+    try expectSelections(&view, &.{.{ .anchor = 0, .head = 1 }});
+    // Select mode extends: from the third line's start back to the first.
+    try press(&view, "3ggvgg<esc>");
+    try expectSelections(&view, &.{.{ .anchor = 35, .head = 0 }});
+}
+
 test "View moves up and down a line" {
     const gpa = std.testing.allocator;
     // A tab from column 2 to 4, wide characters, and a short line: 'd' at
